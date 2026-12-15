@@ -70,6 +70,18 @@ const $ = (id) => document.getElementById(id);
 
 let messages = [];
 let conversationId = null;
+let storeKey = null;
+const save = () => { try { if (storeKey) localStorage.setItem(storeKey, JSON.stringify({ messages, conversationId, html: $("log").innerHTML })); } catch { /* storage full: keep chatting without saving */ } };
+function restore(email) {
+  storeKey = "vtool-chat:" + email;
+  const saved = JSON.parse(localStorage.getItem(storeKey) || "null");
+  if (saved?.messages?.length) { messages = saved.messages; conversationId = saved.conversationId; $("log").innerHTML = saved.html; $("log").querySelectorAll(".change button").forEach((b) => b.disabled = true); }
+}
+function newChat() {
+  messages = []; conversationId = null;
+  $("log").innerHTML = '<div class="msg bot muted">New conversation. Ask anything, or tell me an update.</div>';
+  save();
+}
 
 function show(session) {
   $("signin").hidden = !!session;
@@ -78,9 +90,13 @@ function show(session) {
   $("who").innerHTML = "";
   if (session) {
     $("who").textContent = session.user.email + " · ";
+    const n = document.createElement("button");
+    n.className = "link"; n.textContent = "New chat"; n.onclick = newChat;
+    $("who").appendChild(n); $("who").append(" · ");
+    if (storeKey !== "vtool-chat:" + session.user.email) restore(session.user.email);
     const b = document.createElement("button");
     b.className = "link"; b.textContent = "Sign out";
-    b.onclick = async () => { await sb.auth.signOut(); messages = []; conversationId = null; };
+    b.onclick = async () => { await sb.auth.signOut(); messages = []; conversationId = null; storeKey = null; location.reload(); };
     $("who").appendChild(b);
     loadApprovals();
   }
@@ -182,7 +198,7 @@ async function ask(text) {
   $("send").disabled = true;
   messages.push({ role: "user", content: text });
   let answer = "", done = false;
-  const render = () => { out.className = "msg bot"; out.innerHTML = DOMPurify.sanitize(marked.parse(answer)); };
+  const render = () => { out.className = "msg bot"; out.innerHTML = DOMPurify.sanitize(marked.parse(answer || "_No reply came back. Please try again._")); };
   try {
     const { data: { session } } = await sb.auth.getSession();
     const res = await fetch(SUPABASE_URL + "/functions/v1/chat", {
@@ -215,7 +231,7 @@ async function ask(text) {
     messages.pop();
     out.className = "msg bot";
     out.textContent = (answer ? answer + "\n\n" : "") + "Something went wrong: " + (err.message || err) + ". Please try again.";
-  } finally { $("send").disabled = false; }
+  } finally { $("send").disabled = false; save(); }
 }
 
 $("askForm").onsubmit = (e) => { e.preventDefault(); const t = $("q").value.trim(); if (t) { $("q").value = ""; ask(t); } };

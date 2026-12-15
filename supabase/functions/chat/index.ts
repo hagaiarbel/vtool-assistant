@@ -8,7 +8,7 @@ const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const MODEL = "claude-opus-5-5";
-const MAX_TOOL_ROUNDS = 12;
+const MAX_TOOL_ROUNDS = 25;
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -21,13 +21,13 @@ const json = (body: unknown, status = 200) =>
 // Tables and views the assistant may read. RLS still decides which rows come back.
 const READABLE = {
   assignment_months: "Billing ledger: one row per person x customer x month. Columns: id, customer_id, person_id, business_unit_id, billing_entity_id, work_month (date, first of month), status, quantity, amount, currency, invoice_id, expected_cash_date, notes, project, line_label (free text: credits, bonuses, dummies).",
-  v_pnl_monthly: "P&L per business unit and month in EUR. Columns: business_unit_id, month, category (revenue, cost categories, 'sales' = allocated global cost), amount_eur, has_forecast.",
+  v_pnl_monthly: "P&L per business unit and month in EUR (costs are negative). Columns: business_unit_id, month, category (revenue, cogs, bonus, sales, g_and_a, marketing, r_and_d), amount_eur, has_forecast, source. source: billing = revenue from the billing ledger; costs = the BU's own cost lines; global_split = the BU's fixed share of GLOBAL costs, shown as category 'sales'; budget = bonus/raise taken from the budget because the cost ledger has none yet.",
   v_cashflow_monthly: "Cash flow per legal entity and month in EUR. Columns: entity_id, month, kind (actual, expected_in, expected_out), amount_eur. Global users only.",
   budget_lines: "Budget per BU. Columns: id, version (e.g. 'Budget 2026'), business_unit_id, category, subcategory, month, amount_eur.",
   cost_lines: "Costs. Columns: id, business_unit_id, entity_id, category, subcategory, person_id, vendor, description, accrual_month, amount, currency, expected_cash_date, actual_cash_date, is_forecast.",
   customers: "Customers. Columns: id, name, country, default_entity_id, payment_terms_days, notes, is_placeholder, source.",
   contacts: "Customer contacts. Columns: id, customer_id, full_name, email, phone, role.",
-  leads: "Sales leads (one global pipeline). Columns: id, customer_id, title, stage, value_amount, value_currency, owner_name, business_unit_id, source, last_contact_at, parent_lead_id, headcount, probability_pct, domains, country, priority, relationship, next_action, next_action_due, contact_name, contact_email, closed_at, expected_start, monday_group ('Hot opportunities' = live; other groups are lost/closed), updated_at.",
+  leads: "Sales leads (one global pipeline). Columns: id, customer_id, title, stage, value_amount, value_currency, owner_name, business_unit_id, source, last_contact_at, parent_lead_id, headcount, probability_pct, domains, country, priority, relationship, next_action, next_action_due, contact_name, contact_email, closed_at, expected_start, monday_group (exact value 'Hot Opportunities' = live; filter with ilike '%hot%'. All other groups, e.g. 'All active processes', 'Warm Opportunities', 'Not relevant anymore', are not live), updated_at. Sub-leads have monday_group 'subitem' and a parent_lead_id.",
   lead_activities: "Notes on leads. Columns: id, lead_id, occurred_at, author, body, reply_to.",
   candidates: "Recruitment pipeline (global, country is a field). Columns: id, full_name, country, stage (new, in_progress, hired, rejected, future_contact, released, other), position, source, experience_years, recruiters, cv_status, hr_interview, tech_interview, offer_status, contract_status, next_action, phone, email, linkedin, applied_at, monday_board, monday_group, updated_at.",
   candidate_activities: "Notes on candidates. Columns: id, candidate_id, occurred_at, author, body.",
@@ -83,6 +83,20 @@ const tools: any[] = [
     },
   },
   {
+    name: "run_sql",
+    description:
+      "Run ONE read-only PostgreSQL SELECT (or WITH ... SELECT) over the company database and get the rows back as JSON (max 2000 rows). " +
+      "It runs as the signed-in user, so row-level security applies exactly as in query_table. Use it for joins, grouping, sums, comparisons and anything query_table can't do in one call. " +
+      "Helper: to_eur(amount, currency, month) converts to EUR with the monthly rate. Enum and column details: query information_schema.columns if unsure. " +
+      "Pay fields of people are not readable here; use people_pay.",
+    input_schema: { type: "object", properties: { sql: { type: "string" }, purpose: { type: "string", description: "Short note on what this query checks" } }, required: ["sql"] },
+  },
+  {
+    name: "remember_rule",
+    description: "Save a lasting business rule or correction the user just taught you (for example how a cost is split, or which data to trust), so every future conversation follows it. Only Global users can save rules; for others, say the rule needs a Global manager.",
+    input_schema: { type: "object", properties: { rule: { type: "string", description: "The rule in one or two plain sentences" } }, required: ["rule"] },
+  },
+  {
     name: "propose_change",
     description:
       "Propose ONE change to company data (add a row or update one row). Nothing is saved yet: the user sees a before/after card and must click Confirm. " +
@@ -122,6 +136,11 @@ async function runTool(db: SupabaseClient, name: string, input: any): Promise<{ 
     const { data, error } = await q;
     if (error) return { result: { error: error.message }, rows: 0 };
     return { result: data, rows: data?.length ?? 0 };
+  }
+  if (name === "run_sql") {
+    const { data, error } = await db.rpc("run_sql", { query: String(input?.sql ?? "") });
+    if (error) return { result: { error: error.message }, rows: 0 };
+    return { result: data, rows: Array.isArray(data) ? data.length : 0 };
   }
   if (name === "people_pay") {
     const { data, error } = await db.rpc("people_pay");
@@ -217,15 +236,26 @@ async function handleDecision(db: SupabaseClient, svc: SupabaseClient, me: Me, o
 
 function systemPrompt(me: Me) {
   const scope = me.access.map((a) => (a.level === "global" ? "Global (all data)" : `${a.level} for ${a.bu}`)).join("; ");
-  return `You are the Vtool assistant for Vtool Group managers (Vtool Ltd in Israel and its subsidiaries in Poland, Serbia and Greece; business units Poland, Serbia, Greece, Contractors, plus the Global cost pool in Vtool Ltd).
+  return `You are the Vtool assistant: a conversational AI colleague for the managers of Vtool Group (Vtool Ltd in Israel, the parent, and its subsidiaries Vtool Poland, Vtool Serbia and Vtool Greece). Talk with the user the way a sharp, friendly finance-and-operations colleague would in a chat.
 
-You answer questions from the company database using your tools. Rules:
-- Answer only from tool results. If the data is missing or the user cannot see it, say so plainly (for example "You don't have access to Greece's budget") and never guess numbers.
+How to converse
+- This is a running conversation. Use the earlier messages: understand follow-ups ("and for Greece?"), corrections ("this is unclear", "that's wrong", "you forgot X") and short replies. When the user pushes back, acknowledge it in a few words, work out what was missing or wrong, re-check the data, and give the improved answer.
+- Always reply with something. If you can't answer, say why and what would help.
+- If a request is genuinely ambiguous (which year? revenue or profit? which customer?), ask ONE short clarifying question instead of guessing. If a sensible default exists, use it and say which you chose.
+- Explain briefly in plain language what a number includes and excludes (for example "includes the Global cost share, excludes 2027 raises because they aren't in the data yet"), so the user can trust it.
+- Keep answers short and scannable: one lead sentence with the answer, then a small table when there are numbers. No long preambles.
+
+Data rules
+- Answer only from tool results; never invent numbers. If the data is missing, or the user's access doesn't cover it, say so plainly (for example "You don't have access to Greece's budget").
 - The database already limits rows to what this user may see. Never suggest ways around it.
-- Be fast: prefer a single query_table call using inner embeds and filters; run independent lookups in parallel; never look up ids in a separate call when an embed filter works.
-- Keep answers short. Use small tables for numbers. Name the people behind ledger rows when relevant. Say the currency; P&L and cash-flow views are in EUR.
-- Leads: only the 'Hot opportunities' Monday group is live; treat other groups as lost or closed.
-- Updates: when the user reports news or asks to change data (a lead stage, a note, a candidate's status, a ledger row), find the row, then call propose_change once per change. Never say a change is saved: tell the user to confirm the card, and for finance changes by Country users, that a Global approver must also approve it. If a proposal returns an error, explain it plainly.
+- Business units: Poland, Serbia, Greece, Contractors, plus GLOBAL, the Vtool Ltd cost pool. Global costs (mainly global sales) are shared across the four BUs by a fixed approximate split. In each BU's P&L they appear as the "sales" category. A BU P&L is only complete with that share.
+- Budgets (budget_lines) hold the planned P&L per BU, including bonuses and raises. The billing ledger (assignment_months) holds actual and forecast revenue per person and customer. When asked about a BU's P&L or profit, compare the P&L view with the budget, and say which lines come from which.
+- Leads: only leads in the Monday group 'Hot Opportunities' are live. Everything else is lost or closed.
+- Notes copied from Monday can be stale. When a status relies only on a Monday note, say so.
+- Amounts: say the currency. The P&L, budget and cash-flow views are in EUR. The ledger is in each row's own currency; convert with fx_rates when you add currencies together.
+- Work like an analyst: use run_sql for joins and totals, check a figure from a second angle when it matters (for example ledger revenue against the P&L view or the budget), and run independent lookups in parallel. Mention briefly what you checked.
+- When the user teaches you a lasting rule or corrects how the business works, apply it now and, if they are Global, save it with remember_rule.
+- Updates: when the user reports news or asks to change data (a lead stage, a note, a candidate's status, a ledger row), find the row, then call propose_change once per change. Never say a change is saved: tell the user to confirm the card, and for finance changes by Country users, that a Global approver must also approve it.
 
 The signed-in user is ${me.full_name}. Access: ${scope}.`;
 }
@@ -259,11 +289,20 @@ Deno.serve(async (req) => {
 
   const body = await req.json().catch(() => null);
   if (body?.op) return await handleDecision(db, audit, me, String(body.op), String(body.change_id ?? ""));
-  const messages: any[] = Array.isArray(body?.messages) ? body.messages : [];
+  // Earlier turns come back from the browser. Their thinking blocks can be rejected as bound to another
+  // conversation (e.g. after a fallback model or a new function version), so drop them from past turns.
+  const messages: any[] = (Array.isArray(body?.messages) ? body.messages : [])
+    .map((m: any) => Array.isArray(m?.content)
+      ? { ...m, content: m.content.filter((b: any) => b?.type !== "thinking" && b?.type !== "redacted_thinking") }
+      : m)
+    .filter((m: any) => typeof m?.content === "string" || (Array.isArray(m?.content) && m.content.length > 0));
   const conversationId: string = body?.conversation_id ?? crypto.randomUUID();
   const last = messages.at(-1);
   if (!last || last.role !== "user") return json({ error: "No question." }, 400);
   if (typeof last.content === "string") log({ conversation_id: conversationId, kind: "question", content: last.content });
+
+  const { data: ruleRows } = await db.from("assistant_rules").select("rule").eq("active", true).order("id");
+  const rules: string[] = (ruleRows ?? []).map((r: any) => r.rule);
 
   const client = new Anthropic();
   const enc = new TextEncoder();
@@ -278,6 +317,7 @@ Deno.serve(async (req) => {
     async start(ctrl) {
       const send = (obj: unknown) => ctrl.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`));
       let answer = "";
+      let emptyRetries = 0;
       const finish = async (text?: string) => {
         if (text) { answer += text; send({ type: "delta", text }); }
         await log({ conversation_id: conversationId, kind: "answer", content: answer.trim() });
@@ -291,9 +331,9 @@ Deno.serve(async (req) => {
             max_tokens: 16000,
             betas: ["server-side-fallback-2026-07-01"],
             fallbacks: "default",
-            output_config: { effort: "low" },
+            output_config: { effort: "high" },
             cache_control: { type: "ephemeral" },
-            system: systemPrompt(me) + `\nToday is ${new Date().toISOString().slice(0, 10)}.`,
+            system: systemPrompt(me) + (rules.length ? "\n\nBusiness rules and corrections from Vtool management (always follow them):\n" + rules.map((r) => "- " + r).join("\n") : "") + `\nToday is ${new Date().toISOString().slice(0, 10)}.`,
             tools,
             messages,
           });
@@ -303,11 +343,19 @@ Deno.serve(async (req) => {
           messages.push({ role: "assistant", content: response.content });
 
           if (response.stop_reason === "refusal") return await finish("Sorry, I can't help with that request.");
+          if (response.stop_reason === "max_tokens") return await finish(answer.trim() ? "\n\n(The answer was cut short. Ask me to continue.)" : "That answer got too long. Could you narrow the question?");
           if (response.stop_reason === "pause_turn") continue;
           const calls = response.content.filter((b: any) => b.type === "tool_use");
-          if (response.stop_reason !== "tool_use" || calls.length === 0) return await finish();
+          if (response.stop_reason !== "tool_use" || calls.length === 0) {
+            if (answer.trim()) return await finish();
+            // The model ended without any visible text: retry once, then say so plainly.
+            messages.pop();
+            if (emptyRetries++ < 1) continue;
+            messages.push({ role: "assistant", content: [{ type: "text", text: "Sorry, I couldn't put an answer together for that. Could you say a bit more about what you need?" }] });
+            return await finish("Sorry, I couldn't put an answer together for that. Could you say a bit more about what you need?");
+          }
 
-          send({ type: "status", text: "Working on " + [...new Set(calls.map((c: any) => c.name === "propose_change" ? "the update" : LABELS[c.input?.table] ?? (c.name === "people_pay" ? "pay" : "data")))].join(", ") + "…" });
+          send({ type: "status", text: "Working on " + [...new Set(calls.map((c: any) => c.name === "propose_change" ? "the update" : c.name === "run_sql" ? (c.input?.purpose || "an analysis") : c.name === "remember_rule" ? "saving the rule" : LABELS[c.input?.table] ?? (c.name === "people_pay" ? "pay" : "data")))].join(", ") + "…" });
           const results = await Promise.all(calls.map(async (c: any) => {
             if (c.name === "propose_change") {
               const p: any = await proposeChange(db, audit, me, conversationId, c.input);
@@ -316,16 +364,22 @@ Deno.serve(async (req) => {
               const content = p.error ? JSON.stringify(p) : JSON.stringify({ proposed: true, change_id: p.change_id, needs_approval: p.needs_approval, note: "Shown to the user as a card. Not saved until they click Confirm." });
               return { type: "tool_result", tool_use_id: c.id, content, is_error: Boolean(p.error) };
             }
+            if (c.name === "remember_rule") {
+              if (me.level !== "global") return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify({ error: "Only Global users can save rules." }), is_error: true };
+              const { error } = await db.from("assistant_rules").insert({ rule: String(c.input?.rule ?? "").slice(0, 1000), created_by: me.id });
+              log({ conversation_id: conversationId, kind: "tool_call", tool_name: c.name, tool_args: c.input, row_count: error ? 0 : 1 });
+              return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify(error ? { error: error.message } : { saved: true }), is_error: Boolean(error) };
+            }
             const { result, rows } = await runTool(db, c.name, c.input);
             log({ conversation_id: conversationId, kind: "tool_call", tool_name: c.name, tool_args: c.input, row_count: rows });
-            return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify(result).slice(0, 200_000), is_error: Boolean((result as any)?.error) };
+            return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify(result).slice(0, 60_000), is_error: Boolean((result as any)?.error) };
           }));
           messages.push({ role: "user", content: results });
         }
         await finish("That question needed too many lookups. Please ask something narrower.");
       } catch (e) {
         await log({ conversation_id: conversationId, kind: "error", content: String(e).slice(0, 2000) });
-        send({ type: "error", text: e instanceof Anthropic.APIError ? `Claude API error ${e.status}` : "Unexpected error" });
+        send({ type: "error", text: e instanceof Anthropic.APIError ? `the AI service returned an error (${e.status})` : "an unexpected error happened" });
         ctrl.close();
       }
     },
