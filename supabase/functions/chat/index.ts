@@ -41,6 +41,17 @@ const READABLE = {
 } as const;
 type TableName = keyof typeof READABLE;
 
+// Tables users may change through the chat. Finance tables need a Global approver when a Country user proposes.
+const WRITABLE: Record<string, { finance: boolean }> = {
+  leads: { finance: false }, lead_activities: { finance: false },
+  customers: { finance: false }, contacts: { finance: false },
+  candidates: { finance: false }, candidate_activities: { finance: false },
+  people: { finance: false },
+  assignment_months: { finance: true }, cost_lines: { finance: true },
+};
+const LOCKED = new Set(["id", "created_at", "updated_at", "monday_item_id", "monday_update_id", "monday_board", "monday_group", "monday_fields", "source_row"]);
+const PEOPLE_COLS = "id,full_name,email,kind,business_unit_id,employer_entity_id,start_date,end_date,app_user_id";
+
 const tools: any[] = [
   {
     name: "query_table",
@@ -69,6 +80,25 @@ const tools: any[] = [
         limit: { type: "integer", description: "Max rows, up to 2000. Default 500." },
       },
       required: ["table"],
+    },
+  },
+  {
+    name: "propose_change",
+    description:
+      "Propose ONE change to company data (add a row or update one row). Nothing is saved yet: the user sees a before/after card and must click Confirm. " +
+      "Finance changes (assignment_months, cost_lines) by a Country user also wait for a Global approver. " +
+      "For updates, first find the row id with query_table, and send only the fields that change. For notes, add a row to lead_activities or candidate_activities (author and time are filled in for you). " +
+      "Writable tables: " + Object.keys(WRITABLE).join(", ") + ".",
+    input_schema: {
+      type: "object",
+      properties: {
+        table: { type: "string", enum: Object.keys(WRITABLE) },
+        action: { type: "string", enum: ["insert", "update"] },
+        row_id: { type: "string", description: "id of the row to update (update only)" },
+        values: { type: "object", description: "Column -> new value" },
+        summary: { type: "string", description: "One plain sentence describing the change, shown on the card" },
+      },
+      required: ["table", "action", "values", "summary"],
     },
   },
   {
@@ -103,7 +133,89 @@ async function runTool(db: SupabaseClient, name: string, input: any): Promise<{ 
   return { result: { error: "Unknown tool" }, rows: 0 };
 }
 
-function systemPrompt(me: { full_name: string; access: { level: string; bu: string | null }[] }) {
+type Me = { id: string; full_name: string; level: string | null; access: { level: string; bu: string | null }[] };
+
+async function proposeChange(db: SupabaseClient, svc: SupabaseClient, me: Me, conversationId: string, input: any) {
+  const table = input?.table, action = input?.action;
+  const cfg = WRITABLE[table];
+  if (!cfg) return { error: "That table can't be changed from the chat." };
+  if (!["insert", "update"].includes(action)) return { error: "Action must be insert or update." };
+  const values: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(input.values ?? {})) if (!LOCKED.has(k)) values[k] = v;
+  if (table.endsWith("_activities") && action === "insert") {
+    values.author ??= me.full_name;
+    values.occurred_at ??= new Date().toISOString();
+  }
+  if (Object.keys(values).length === 0) return { error: "No fields to change." };
+
+  let before: Record<string, unknown> | null = null;
+  if (action === "update") {
+    if (!input.row_id) return { error: "row_id is required for an update." };
+    const { data } = await db.from(table).select(table === "people" ? PEOPLE_COLS : "*").eq("id", input.row_id).maybeSingle();
+    if (!data) return { error: "Row not found, or you don't have access to it." };
+    before = data as Record<string, unknown>;
+  }
+
+  let bu: number | null = null, needsApproval = false;
+  if (cfg.finance) {
+    const bus = new Set<number>();
+    if (before?.business_unit_id != null) bus.add(Number(before.business_unit_id));
+    if (values.business_unit_id != null) bus.add(Number(values.business_unit_id));
+    if (bus.size === 0) return { error: "business_unit_id is required for finance rows." };
+    for (const b of bus) {
+      const { data: ok } = await db.rpc("can_write_bu", { bu: b });
+      if (!ok) return { error: "You can only change finance rows of your own business unit." };
+    }
+    bu = Number(values.business_unit_id ?? before?.business_unit_id);
+    needsApproval = me.level !== "global";
+  }
+
+  const beforeShown = before ? Object.fromEntries(Object.keys(values).map((k) => [k, before![k] ?? null])) : null;
+  const { data: pc, error } = await svc.from("pending_changes").insert({
+    requested_by: me.id, conversation_id: conversationId, table_name: table, action, row_id: input.row_id ?? null,
+    business_unit_id: bu, values, before: beforeShown, summary: String(input.summary ?? "").slice(0, 500), needs_approval: needsApproval,
+  }).select("id").single();
+  if (error) return { error: "Could not record the proposal: " + error.message };
+  return { change_id: pc.id, table, action, summary: input.summary, before: beforeShown, after: values, needs_approval: needsApproval };
+}
+
+async function applyChange(db: SupabaseClient, pc: any): Promise<{ ok: boolean; id?: string; error?: string }> {
+  if (pc.action === "insert") {
+    const { data, error } = await db.from(pc.table_name).insert(pc.values).select("id").single();
+    return error ? { ok: false, error: error.message } : { ok: true, id: data.id };
+  }
+  const { data, error } = await db.from(pc.table_name).update(pc.values).eq("id", pc.row_id).select("id");
+  if (error) return { ok: false, error: error.message };
+  if (!data?.length) return { ok: false, error: "You don't have permission to change this row." };
+  return { ok: true, id: pc.row_id };
+}
+
+async function handleDecision(db: SupabaseClient, svc: SupabaseClient, me: Me, op: string, changeId: string) {
+  const { data: pc } = await db.from("pending_changes").select("*").eq("id", changeId).maybeSingle();
+  if (!pc) return json({ error: "Change not found." }, 404);
+  const now = new Date().toISOString();
+  const set = (patch: Record<string, unknown>) => svc.from("pending_changes").update(patch).eq("id", pc.id);
+
+  if (op === "confirm" || op === "cancel") {
+    if (pc.requested_by !== me.id || pc.status !== "proposed") return json({ error: "This change can't be confirmed now." }, 409);
+    if (op === "cancel") { await set({ status: "cancelled", decided_at: now }); return json({ status: "cancelled" }); }
+    if (pc.needs_approval) { await set({ status: "awaiting_approval" }); return json({ status: "awaiting_approval" }); }
+    const r = await applyChange(db, pc);
+    await set(r.ok ? { status: "applied", applied_row_id: r.id, decided_at: now } : { status: "failed", error: r.error, decided_at: now });
+    return json(r.ok ? { status: "applied" } : { status: "failed", error: r.error });
+  }
+  if (op === "approve" || op === "reject") {
+    if (me.level !== "global") return json({ error: "Only Global users can approve changes." }, 403);
+    if (pc.status !== "awaiting_approval") return json({ error: "This change is not waiting for approval." }, 409);
+    if (op === "reject") { await set({ status: "rejected", decided_by: me.id, decided_at: now }); return json({ status: "rejected" }); }
+    const r = await applyChange(db, pc);
+    await set(r.ok ? { status: "applied", applied_row_id: r.id, decided_by: me.id, decided_at: now } : { status: "failed", error: r.error, decided_by: me.id, decided_at: now });
+    return json(r.ok ? { status: "applied" } : { status: "failed", error: r.error });
+  }
+  return json({ error: "Unknown operation." }, 400);
+}
+
+function systemPrompt(me: Me) {
   const scope = me.access.map((a) => (a.level === "global" ? "Global (all data)" : `${a.level} for ${a.bu}`)).join("; ");
   return `You are the Vtool assistant for Vtool Group managers (Vtool Ltd in Israel and its subsidiaries in Poland, Serbia and Greece; business units Poland, Serbia, Greece, Contractors, plus the Global cost pool in Vtool Ltd).
 
@@ -113,7 +225,7 @@ You answer questions from the company database using your tools. Rules:
 - Be fast: prefer a single query_table call using inner embeds and filters; run independent lookups in parallel; never look up ids in a separate call when an embed filter works.
 - Keep answers short. Use small tables for numbers. Name the people behind ledger rows when relevant. Say the currency; P&L and cash-flow views are in EUR.
 - Leads: only the 'Hot opportunities' Monday group is live; treat other groups as lost or closed.
-- This version is read-only. If the user asks to change data, say updates are coming in the next version and describe the change you would make.
+- Updates: when the user reports news or asks to change data (a lead stage, a note, a candidate's status, a ledger row), find the row, then call propose_change once per change. Never say a change is saved: tell the user to confirm the card, and for finance changes by Country users, that a Global approver must also approve it. If a proposal returns an error, explain it plainly.
 
 The signed-in user is ${me.full_name}. Access: ${scope}.`;
 }
@@ -133,9 +245,12 @@ Deno.serve(async (req) => {
   const { data: appUser } = await db.from("app_users").select("id, full_name, active").eq("auth_id", userData.user.id).maybeSingle();
   if (!appUser?.active) return json({ error: "Your account is not enabled for the Vtool app." }, 403);
   const { data: access } = await db.from("user_access").select("level, business_units(code)").eq("user_id", appUser.id);
-  const me = {
+  const accessList = (access ?? []).map((a: any) => ({ level: a.level, bu: a.business_units?.code ?? null }));
+  const me: Me = {
+    id: appUser.id,
     full_name: appUser.full_name,
-    access: (access ?? []).map((a: any) => ({ level: a.level, bu: a.business_units?.code ?? null })),
+    level: accessList.some((a) => a.level === "global") ? "global" : accessList.some((a) => a.level === "country") ? "country" : accessList.length ? "hr" : null,
+    access: accessList,
   };
 
   const audit = createClient(SUPABASE_URL, SERVICE_KEY);
@@ -143,6 +258,7 @@ Deno.serve(async (req) => {
     audit.from("chat_audit").insert({ user_id: appUser.id, ...row }).then(() => {}, () => {});
 
   const body = await req.json().catch(() => null);
+  if (body?.op) return await handleDecision(db, audit, me, String(body.op), String(body.change_id ?? ""));
   const messages: any[] = Array.isArray(body?.messages) ? body.messages : [];
   const conversationId: string = body?.conversation_id ?? crypto.randomUUID();
   const last = messages.at(-1);
@@ -191,8 +307,15 @@ Deno.serve(async (req) => {
           const calls = response.content.filter((b: any) => b.type === "tool_use");
           if (response.stop_reason !== "tool_use" || calls.length === 0) return await finish();
 
-          send({ type: "status", text: "Looking up " + [...new Set(calls.map((c: any) => LABELS[c.input?.table] ?? (c.name === "people_pay" ? "pay" : "data")))].join(", ") + "…" });
+          send({ type: "status", text: "Working on " + [...new Set(calls.map((c: any) => c.name === "propose_change" ? "the update" : LABELS[c.input?.table] ?? (c.name === "people_pay" ? "pay" : "data")))].join(", ") + "…" });
           const results = await Promise.all(calls.map(async (c: any) => {
+            if (c.name === "propose_change") {
+              const p: any = await proposeChange(db, audit, me, conversationId, c.input);
+              log({ conversation_id: conversationId, kind: "tool_call", tool_name: c.name, tool_args: c.input, row_count: p.error ? 0 : 1 });
+              if (!p.error) send({ type: "proposal", change: p });
+              const content = p.error ? JSON.stringify(p) : JSON.stringify({ proposed: true, change_id: p.change_id, needs_approval: p.needs_approval, note: "Shown to the user as a card. Not saved until they click Confirm." });
+              return { type: "tool_result", tool_use_id: c.id, content, is_error: Boolean(p.error) };
+            }
             const { result, rows } = await runTool(db, c.name, c.input);
             log({ conversation_id: conversationId, kind: "tool_call", tool_name: c.name, tool_args: c.input, row_count: rows });
             return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify(result).slice(0, 200_000), is_error: Boolean((result as any)?.error) };

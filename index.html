@@ -27,6 +27,13 @@
   button { font:inherit; padding:10px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; cursor:pointer; }
   button.link { background:none; color:var(--accent); padding:0; }
   button:disabled { opacity:.5; cursor:default; }
+  .change { border:1px solid var(--accent); border-radius:10px; background:#fff; padding:12px 14px; }
+  .change table { border-collapse:collapse; margin:8px 0; font-size:14px; }
+  .change th,.change td { border:1px solid var(--line); padding:4px 8px; text-align:left; vertical-align:top; }
+  .change .new { background:#ecfdf3; } .change .old { color:var(--quiet); text-decoration:line-through; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  button.ghost { background:#fff; color:var(--ink); border:1px solid var(--line); }
+  #approvals { margin-bottom:16px; }
 </style>
 </head>
 <body>
@@ -42,7 +49,8 @@
     <p id="signinMsg" class="muted"></p>
   </section>
   <section id="chat" hidden>
-    <div id="log"><div class="msg bot muted">Ask about billing, P&amp;L, cash flow, budgets, leads, recruitment or people. You'll only see data your access allows.</div></div>
+    <div id="approvals" hidden></div>
+    <div id="log"><div class="msg bot muted">Ask about billing, P&amp;L, cash flow, budgets, leads, recruitment or people, or tell me an update (for example &quot;AMD lead moved to negotiation&quot;). You'll confirm every change before it's saved. You only see data your access allows.</div></div>
   </section>
 </main>
 <form class="ask" id="askForm" hidden><div>
@@ -74,6 +82,7 @@ function show(session) {
     b.className = "link"; b.textContent = "Sign out";
     b.onclick = async () => { await sb.auth.signOut(); messages = []; conversationId = null; };
     $("who").appendChild(b);
+    loadApprovals();
   }
 }
 sb.auth.onAuthStateChange((_e, session) => show(session));
@@ -98,6 +107,72 @@ function add(cls, html) {
   $("log").appendChild(d);
   d.scrollIntoView({ behavior: "smooth", block: "end" });
   return d;
+}
+
+const esc = (v) => DOMPurify.sanitize(String(v ?? "—"));
+const fmt = (v) => v === null || v === undefined ? "—" : typeof v === "object" ? JSON.stringify(v) : String(v);
+
+async function call(body) {
+  const { data: { session } } = await sb.auth.getSession();
+  const res = await fetch(SUPABASE_URL + "/functions/v1/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", apikey: PUBLISHABLE_KEY, Authorization: "Bearer " + session.access_token },
+    body: JSON.stringify(body),
+  });
+  return res.json().catch(() => ({ error: "HTTP " + res.status }));
+}
+
+function changeTable(before, after) {
+  let h = "<table><tr><th>Field</th>" + (before ? "<th>Now</th>" : "") + "<th>New</th></tr>";
+  for (const k of Object.keys(after)) {
+    h += "<tr><td>" + esc(k) + "</td>" + (before ? '<td class="old">' + esc(fmt(before[k])) + "</td>" : "") + '<td class="new">' + esc(fmt(after[k])) + "</td></tr>";
+  }
+  return h + "</table>";
+}
+
+const STATUS = {
+  applied: "Saved.", cancelled: "Cancelled.", awaiting_approval: "Sent to a Global manager for approval.",
+  rejected: "Rejected.", failed: "Not saved",
+};
+
+function proposalCard(c) {
+  const d = document.createElement("div");
+  d.className = "change";
+  d.innerHTML = "<b>" + esc(c.action === "insert" ? "Add to " : "Update in ") + esc(c.table) + "</b><div>" + esc(c.summary) + "</div>" +
+    changeTable(c.before, c.after) +
+    (c.needs_approval ? '<p class="muted">After you confirm, a Global manager must approve this finance change.</p>' : "") +
+    '<div class="row"><button data-op="confirm">Confirm</button><button class="ghost" data-op="cancel">Cancel</button><span class="muted"></span></div>';
+  d.querySelectorAll("button").forEach((b) => b.onclick = async () => {
+    d.querySelectorAll("button").forEach((x) => x.disabled = true);
+    const r = await call({ op: b.dataset.op, change_id: c.change_id });
+    d.querySelector("span").textContent = r.error ? r.error : (STATUS[r.status] || r.status) + (r.error ? ": " + r.error : "");
+    if (r.status === "failed") d.querySelector("span").textContent = "Not saved: " + r.error;
+    if (r.error && !r.status) d.querySelectorAll("button").forEach((x) => x.disabled = false);
+  });
+  return d;
+}
+
+async function loadApprovals() {
+  const box = $("approvals");
+  const { data: level } = await sb.rpc("my_level");
+  if (level !== "global") { box.hidden = true; return; }
+  const { data } = await sb.from("pending_changes").select("id,created_at,table_name,action,summary,before,values,requested_by,app_users!pending_changes_requested_by_fkey(full_name)").eq("status", "awaiting_approval").order("created_at");
+  if (!data?.length) { box.hidden = true; return; }
+  box.hidden = false;
+  box.innerHTML = '<div class="card"><b>Waiting for your approval (' + data.length + ')</b></div>';
+  const card = box.firstChild;
+  for (const pc of data) {
+    const d = document.createElement("div");
+    d.style.marginTop = "12px";
+    d.innerHTML = "<div>" + esc(pc.app_users?.full_name) + ": " + esc(pc.summary) + "</div>" + changeTable(pc.before, pc.values) +
+      '<div class="row"><button data-op="approve">Approve</button><button class="ghost" data-op="reject">Reject</button><span class="muted"></span></div>';
+    d.querySelectorAll("button").forEach((b) => b.onclick = async () => {
+      d.querySelectorAll("button").forEach((x) => x.disabled = true);
+      const r = await call({ op: b.dataset.op, change_id: pc.id });
+      d.querySelector("span").textContent = r.status === "failed" ? "Not saved: " + r.error : r.error || STATUS[r.status] || r.status;
+    });
+    card.appendChild(d);
+  }
 }
 
 async function ask(text) {
@@ -129,7 +204,8 @@ async function ask(text) {
         if (ev.type === "delta") { answer += ev.text; render(); }
         else if (ev.type === "status" && !answer) { out.textContent = ev.text; }
         else if (ev.type === "status") { render(); out.insertAdjacentHTML("beforeend", '<p class="muted">' + DOMPurify.sanitize(ev.text) + "</p>"); }
-        else if (ev.type === "done") { messages = ev.messages; conversationId = ev.conversation_id; done = true; render(); }
+        else if (ev.type === "proposal") { out.after(proposalCard(ev.change)); }
+        else if (ev.type === "done") { messages = ev.messages; conversationId = ev.conversation_id; done = true; render(); loadApprovals(); }
         else if (ev.type === "error") throw new Error(ev.text);
       }
       out.scrollIntoView({ block: "end" });
