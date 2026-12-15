@@ -52,7 +52,7 @@ const tools: any[] = [
       type: "object",
       properties: {
         table: { type: "string", enum: Object.keys(READABLE) },
-        select: { type: "string", description: "Comma-separated columns, PostgREST syntax. Embeds allowed, e.g. 'amount,currency,customers(name),people(full_name)'. Default '*'." },
+        select: { type: "string", description: "Comma-separated columns, PostgREST syntax. Embeds allowed, e.g. 'amount,currency,customers(name),people(full_name)'. To filter on an embedded column use an inner embed, e.g. select 'work_month,amount,currency,customers!inner(name),people(full_name)' with filter column 'customers.name' ilike '%AMD%'. This answers most questions in ONE call. Default '*'." },
         filters: {
           type: "array",
           items: {
@@ -110,6 +110,7 @@ function systemPrompt(me: { full_name: string; access: { level: string; bu: stri
 You answer questions from the company database using your tools. Rules:
 - Answer only from tool results. If the data is missing or the user cannot see it, say so plainly (for example "You don't have access to Greece's budget") and never guess numbers.
 - The database already limits rows to what this user may see. Never suggest ways around it.
+- Be fast: prefer a single query_table call using inner embeds and filters; run independent lookups in parallel; never look up ids in a separate call when an embed filter works.
 - Keep answers short. Use small tables for numbers. Name the people behind ledger rows when relevant. Say the currency; P&L and cash-flow views are in EUR.
 - Leads: only the 'Hot opportunities' Monday group is live; treat other groups as lost or closed.
 - This version is read-only. If the user asks to change data, say updates are coming in the next version and describe the change you would make.
@@ -146,51 +147,65 @@ Deno.serve(async (req) => {
   const conversationId: string = body?.conversation_id ?? crypto.randomUUID();
   const last = messages.at(-1);
   if (!last || last.role !== "user") return json({ error: "No question." }, 400);
-  if (typeof last.content === "string") await log({ conversation_id: conversationId, kind: "question", content: last.content });
+  if (typeof last.content === "string") log({ conversation_id: conversationId, kind: "question", content: last.content });
 
   const client = new Anthropic();
-  try {
-    for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-      const response: any = await (client.beta.messages.create as any)({
-        model: MODEL,
-        max_tokens: 16000,
-        betas: ["server-side-fallback-2026-07-01"],
-        fallbacks: "default",
-        output_config: { effort: "medium" },
-        system: systemPrompt(me) + `\nToday is ${new Date().toISOString().slice(0, 10)}.`,
-        tools,
-        messages,
-      });
-      messages.push({ role: "assistant", content: response.content });
+  const enc = new TextEncoder();
+  const LABELS: Record<string, string> = {
+    assignment_months: "billing", v_pnl_monthly: "P&L", v_cashflow_monthly: "cash flow", budget_lines: "budget",
+    cost_lines: "costs", customers: "customers", contacts: "contacts", leads: "leads", lead_activities: "lead notes",
+    candidates: "recruitment", candidate_activities: "candidate notes", people: "people", contracts: "contracts",
+    invoices: "invoices", cash_movements: "cash movements",
+  };
 
-      if (response.stop_reason === "refusal") {
-        const text = "Sorry, I can't help with that request.";
-        await log({ conversation_id: conversationId, kind: "answer", content: text });
-        return json({ conversation_id: conversationId, messages, answer: text });
+  const stream = new ReadableStream({
+    async start(ctrl) {
+      const send = (obj: unknown) => ctrl.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`));
+      let answer = "";
+      const finish = async (text?: string) => {
+        if (text) { answer += text; send({ type: "delta", text }); }
+        await log({ conversation_id: conversationId, kind: "answer", content: answer.trim() });
+        send({ type: "done", conversation_id: conversationId, messages });
+        ctrl.close();
+      };
+      try {
+        for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+          const s: any = (client.beta.messages.stream as any)({
+            model: MODEL,
+            max_tokens: 16000,
+            betas: ["server-side-fallback-2026-07-01"],
+            fallbacks: "default",
+            output_config: { effort: "low" },
+            cache_control: { type: "ephemeral" },
+            system: systemPrompt(me) + `\nToday is ${new Date().toISOString().slice(0, 10)}.`,
+            tools,
+            messages,
+          });
+          if (round > 0 && answer && !answer.endsWith("\n")) { answer += "\n\n"; send({ type: "delta", text: "\n\n" }); }
+          s.on("text", (t: string) => { answer += t; send({ type: "delta", text: t }); });
+          const response: any = await s.finalMessage();
+          messages.push({ role: "assistant", content: response.content });
+
+          if (response.stop_reason === "refusal") return await finish("Sorry, I can't help with that request.");
+          if (response.stop_reason === "pause_turn") continue;
+          const calls = response.content.filter((b: any) => b.type === "tool_use");
+          if (response.stop_reason !== "tool_use" || calls.length === 0) return await finish();
+
+          send({ type: "status", text: "Looking up " + [...new Set(calls.map((c: any) => LABELS[c.input?.table] ?? (c.name === "people_pay" ? "pay" : "data")))].join(", ") + "…" });
+          const results = await Promise.all(calls.map(async (c: any) => {
+            const { result, rows } = await runTool(db, c.name, c.input);
+            log({ conversation_id: conversationId, kind: "tool_call", tool_name: c.name, tool_args: c.input, row_count: rows });
+            return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify(result).slice(0, 200_000), is_error: Boolean((result as any)?.error) };
+          }));
+          messages.push({ role: "user", content: results });
+        }
+        await finish("That question needed too many lookups. Please ask something narrower.");
+      } catch (e) {
+        await log({ conversation_id: conversationId, kind: "error", content: String(e).slice(0, 2000) });
+        send({ type: "error", text: e instanceof Anthropic.APIError ? `Claude API error ${e.status}` : "Unexpected error" });
+        ctrl.close();
       }
-      if (response.stop_reason === "pause_turn") continue;
-
-      const calls = response.content.filter((b: any) => b.type === "tool_use");
-      if (response.stop_reason !== "tool_use" || calls.length === 0) {
-        const text = response.content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n").trim();
-        await log({ conversation_id: conversationId, kind: "answer", content: text });
-        return json({ conversation_id: conversationId, messages, answer: text });
-      }
-
-      const results = await Promise.all(calls.map(async (c: any) => {
-        const { result, rows } = await runTool(db, c.name, c.input);
-        await log({ conversation_id: conversationId, kind: "tool_call", tool_name: c.name, tool_args: c.input, row_count: rows });
-        const isError = Boolean((result as any)?.error);
-        return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify(result).slice(0, 200_000), is_error: isError };
-      }));
-      messages.push({ role: "user", content: results });
-    }
-    const text = "That question needed too many lookups. Please ask something narrower.";
-    await log({ conversation_id: conversationId, kind: "answer", content: text });
-    return json({ conversation_id: conversationId, messages, answer: text });
-  } catch (e) {
-    const msg = e instanceof Anthropic.APIError ? `Claude API error ${e.status}` : "Unexpected error";
-    await log({ conversation_id: conversationId, kind: "error", content: String(e).slice(0, 2000) });
-    return json({ error: msg }, 502);
-  }
+    },
+  });
+  return new Response(stream, { headers: { ...cors, "Content-Type": "text/event-stream", "Cache-Control": "no-cache" } });
 });
