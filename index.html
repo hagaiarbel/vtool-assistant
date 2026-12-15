@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vtool assistant</title>
+<style>
+  :root { --ink:#1d2433; --quiet:#667085; --line:#e4e7ec; --accent:#2457d6; --bg:#f7f8fa; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; color:var(--ink); background:var(--bg); }
+  header { display:flex; justify-content:space-between; align-items:center; padding:12px 20px; background:#fff; border-bottom:1px solid var(--line); }
+  header b { font-size:16px; } header span { color:var(--quiet); font-size:13px; }
+  main { max-width:860px; margin:0 auto; padding:20px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:20px; }
+  #log { display:flex; flex-direction:column; gap:12px; margin-bottom:96px; }
+  .msg { padding:12px 14px; border-radius:10px; max-width:100%; overflow-x:auto; }
+  .me { background:#e8efff; align-self:flex-end; white-space:pre-wrap; }
+  .bot { background:#fff; border:1px solid var(--line); }
+  .bot table { border-collapse:collapse; margin:6px 0; font-size:14px; }
+  .bot th,.bot td { border:1px solid var(--line); padding:4px 8px; text-align:left; }
+  .bot th { background:#f2f4f7; }
+  .muted { color:var(--quiet); font-size:13px; }
+  form.ask { position:fixed; bottom:0; left:0; right:0; background:#fff; border-top:1px solid var(--line); padding:12px 20px; }
+  form.ask div { max-width:860px; margin:0 auto; display:flex; gap:8px; }
+  textarea, input { flex:1; font:inherit; padding:10px 12px; border:1px solid var(--line); border-radius:8px; }
+  textarea { resize:none; height:46px; }
+  button { font:inherit; padding:10px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; cursor:pointer; }
+  button.link { background:none; color:var(--accent); padding:0; }
+  button:disabled { opacity:.5; cursor:default; }
+</style>
+</head>
+<body>
+<header><b>Vtool assistant</b><span id="who"></span></header>
+<main>
+  <section id="signin" class="card" hidden>
+    <h2 style="margin-top:0">Sign in</h2>
+    <p class="muted">Enter your Vtool email. We'll send you a sign-in link.</p>
+    <form id="signinForm" style="display:flex;gap:8px">
+      <input id="email" type="email" placeholder="name@thevtool.com" required>
+      <button>Send link</button>
+    </form>
+    <p id="signinMsg" class="muted"></p>
+  </section>
+  <section id="chat" hidden>
+    <div id="log"><div class="msg bot muted">Ask about billing, P&amp;L, cash flow, budgets, leads, recruitment or people. You'll only see data your access allows.</div></div>
+  </section>
+</main>
+<form class="ask" id="askForm" hidden><div>
+  <textarea id="q" placeholder="Ask a question… (Enter to send, Shift+Enter for a new line)"></textarea>
+  <button id="send">Send</button>
+</div></form>
+
+<script type="module">
+import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
+import { marked } from "https://cdn.jsdelivr.net/npm/marked@12/+esm";
+import DOMPurify from "https://cdn.jsdelivr.net/npm/dompurify@3/+esm";
+
+const SUPABASE_URL = "https://emyobxnkswivwvfjtnyg.supabase.co";
+const PUBLISHABLE_KEY = "sb_publishable_DFO2AD9r5JPSDYYDIGuD5Q_ihoZhs5J";
+const sb = createClient(SUPABASE_URL, PUBLISHABLE_KEY);
+const $ = (id) => document.getElementById(id);
+
+let messages = [];
+let conversationId = null;
+
+function show(session) {
+  $("signin").hidden = !!session;
+  $("chat").hidden = !session;
+  $("askForm").hidden = !session;
+  $("who").innerHTML = "";
+  if (session) {
+    $("who").textContent = session.user.email + " · ";
+    const b = document.createElement("button");
+    b.className = "link"; b.textContent = "Sign out";
+    b.onclick = async () => { await sb.auth.signOut(); messages = []; conversationId = null; };
+    $("who").appendChild(b);
+  }
+}
+sb.auth.onAuthStateChange((_e, session) => show(session));
+show((await sb.auth.getSession()).data.session);
+
+$("signinForm").onsubmit = async (e) => {
+  e.preventDefault();
+  $("signinMsg").textContent = "Sending…";
+  const { error } = await sb.auth.signInWithOtp({
+    email: $("email").value.trim(),
+    options: { emailRedirectTo: location.origin + location.pathname },
+  });
+  $("signinMsg").textContent = error
+    ? (/not allowed/i.test(error.message) ? "This email isn't enabled for the Vtool app." : "Couldn't send the link: " + error.message)
+    : "Check your inbox for the sign-in link.";
+};
+
+function add(cls, html) {
+  const d = document.createElement("div");
+  d.className = "msg " + cls;
+  d.innerHTML = html;
+  $("log").appendChild(d);
+  d.scrollIntoView({ behavior: "smooth", block: "end" });
+  return d;
+}
+
+async function ask(text) {
+  const me = document.createElement("div"); me.className = "msg me"; me.textContent = text;
+  $("log").appendChild(me);
+  const wait = add("bot muted", "Looking it up…");
+  $("send").disabled = true;
+  messages.push({ role: "user", content: text });
+  try {
+    const { data, error } = await sb.functions.invoke("chat", { body: { messages, conversation_id: conversationId } });
+    if (error) throw error;
+    if (data.error) throw new Error(data.error);
+    messages = data.messages; conversationId = data.conversation_id;
+    wait.className = "msg bot";
+    wait.innerHTML = DOMPurify.sanitize(marked.parse(data.answer || "(no answer)"));
+  } catch (err) {
+    messages.pop();
+    wait.className = "msg bot";
+    wait.textContent = "Something went wrong: " + (err.message || err) + ". Please try again.";
+  } finally { $("send").disabled = false; }
+}
+
+$("askForm").onsubmit = (e) => { e.preventDefault(); const t = $("q").value.trim(); if (t) { $("q").value = ""; ask(t); } };
+$("q").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("askForm").requestSubmit(); } });
+</script>
+</body>
+</html>
