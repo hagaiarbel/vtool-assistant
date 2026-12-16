@@ -34,6 +34,8 @@
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   button.ghost { background:#fff; color:var(--ink); border:1px solid var(--line); }
   #approvals { margin-bottom:16px; }
+  #preview { background:#fff4ce; border:1px solid #e0b100; border-radius:8px; padding:8px 12px; margin-bottom:12px; }
+  #viewAs { font:inherit; padding:2px 6px; border:1px solid var(--line); border-radius:6px; }
 </style>
 </head>
 <body>
@@ -49,6 +51,7 @@
     <p id="signinMsg" class="muted"></p>
   </section>
   <section id="chat" hidden>
+    <div id="preview" hidden></div>
     <div id="approvals" hidden></div>
     <div id="log"><div class="msg bot muted">Ask about billing, P&amp;L, cash flow, budgets, leads, recruitment, people or CVs (for example &quot;send me Nikola Jurisic's latest CV&quot;). You only see data your access allows. For now the app is read-only: please send updates to Hagai.</div></div>
   </section>
@@ -71,7 +74,9 @@ const $ = (id) => document.getElementById(id);
 let messages = [];
 let conversationId = null;
 let storeKey = null;
-const save = () => { try { if (storeKey) localStorage.setItem(storeKey, JSON.stringify({ messages, conversationId, html: $("log").innerHTML })); } catch { /* storage full: keep chatting without saving */ } };
+let viewAs = null; // "View as" preview (admins only; the database checks this, not the page)
+let viewAsName = "";
+const save = () => { try { if (storeKey && !viewAs) localStorage.setItem(storeKey, JSON.stringify({ messages, conversationId, html: $("log").innerHTML })); } catch { /* storage full: keep chatting without saving */ } };
 function restore(email) {
   storeKey = "vtool-chat:" + email;
   const saved = JSON.parse(localStorage.getItem(storeKey) || "null");
@@ -79,7 +84,7 @@ function restore(email) {
 }
 function newChat() {
   messages = []; conversationId = null;
-  $("log").innerHTML = '<div class="msg bot muted">New conversation. Ask anything, or tell me an update.</div>';
+  $("log").innerHTML = '<div class="msg bot muted">New conversation. Ask anything.</div>';
   save();
 }
 
@@ -99,8 +104,31 @@ function show(session) {
     b.onclick = async () => { await sb.auth.signOut(); messages = []; conversationId = null; storeKey = null; location.reload(); };
     $("who").appendChild(b);
     loadApprovals();
+    setupViewAs(session);
   }
 }
+async function setupViewAs(session) {
+  const { data } = await sb.rpc("view_as_options");
+  if (!data?.length) return;
+  const sel = document.createElement("select");
+  sel.id = "viewAs";
+  sel.innerHTML = '<option value="">View as: myself</option>' + data
+    .map((u) => `<option value="${u.id}">View as: ${DOMPurify.sanitize(u.full_name)} (${DOMPurify.sanitize(u.access)})</option>`).join("");
+  sel.value = viewAs || "";
+  sel.onchange = () => {
+    viewAs = sel.value || null;
+    const u = data.find((x) => x.id === viewAs);
+    viewAsName = u ? u.full_name + " (" + u.access + ")" : "";
+    messages = []; conversationId = null;
+    if (viewAs) {
+      $("log").innerHTML = '<div class="msg bot muted">Preview conversation. Answers use ' + DOMPurify.sanitize(viewAsName) + "'s permissions.</div>";
+    } else { storeKey = null; restore(session.user.email); if (!messages.length) newChat(); }
+    $("preview").hidden = !viewAs;
+    $("preview").innerHTML = viewAs ? "<b>Preview mode:</b> you see exactly what " + DOMPurify.sanitize(viewAsName) + " sees. Read-only. This chat isn't saved." : "";
+  };
+  $("who").append(" · "); $("who").appendChild(sel);
+}
+
 sb.auth.onAuthStateChange((_e, session) => show(session));
 show((await sb.auth.getSession()).data.session);
 
@@ -132,7 +160,7 @@ async function call(body) {
   const { data: { session } } = await sb.auth.getSession();
   const res = await fetch(SUPABASE_URL + "/functions/v1/chat", {
     method: "POST",
-    headers: { "Content-Type": "application/json", apikey: PUBLISHABLE_KEY, Authorization: "Bearer " + session.access_token },
+    headers: { "Content-Type": "application/json", apikey: PUBLISHABLE_KEY, Authorization: "Bearer " + session.access_token, ...(viewAs ? { "x-view-as": viewAs } : {}) },
     body: JSON.stringify(body),
   });
   return res.json().catch(() => ({ error: "HTTP " + res.status }));
@@ -205,7 +233,7 @@ async function ask(text) {
     const { data: { session } } = await sb.auth.getSession();
     const res = await fetch(SUPABASE_URL + "/functions/v1/chat", {
       method: "POST",
-      headers: { "Content-Type": "application/json", apikey: PUBLISHABLE_KEY, Authorization: "Bearer " + session.access_token },
+      headers: { "Content-Type": "application/json", apikey: PUBLISHABLE_KEY, Authorization: "Bearer " + session.access_token, ...(viewAs ? { "x-view-as": viewAs } : {}) },
       body: JSON.stringify({ messages, conversation_id: conversationId }),
     });
     if (!res.ok || !res.body) { const j = await res.json().catch(() => ({})); throw new Error(j.error || "HTTP " + res.status); }
@@ -246,7 +274,7 @@ $("log").addEventListener("click", async (e) => {
     const { data: { session } } = await sb.auth.getSession();
     const res = await fetch(SUPABASE_URL + "/functions/v1/chat", {
       method: "POST",
-      headers: { "Content-Type": "application/json", apikey: PUBLISHABLE_KEY, Authorization: "Bearer " + session.access_token },
+      headers: { "Content-Type": "application/json", apikey: PUBLISHABLE_KEY, Authorization: "Bearer " + session.access_token, ...(viewAs ? { "x-view-as": viewAs } : {}) },
       body: JSON.stringify({ op: "cv", id: a.getAttribute("href").slice(4), conversation_id: conversationId }),
     });
     const j = await res.json();

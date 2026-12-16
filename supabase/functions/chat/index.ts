@@ -15,7 +15,7 @@ const WRITES_ENABLED = false;
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-view-as",
   "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
 };
 const json = (body: unknown, status = 200) =>
@@ -133,6 +133,7 @@ const allTools: any[] = [
   },
 ];
 
+const readOnlyTools = allTools.filter((t) => t.name !== "propose_change" && t.name !== "remember_rule");
 const tools = allTools.filter((t) => WRITES_ENABLED || (t.name !== "propose_change" && t.name !== "remember_rule"));
 
 async function runTool(db: SupabaseClient, name: string, input: any): Promise<{ result: unknown; rows: number }> {
@@ -353,7 +354,10 @@ The signed-in user is ${me.full_name}. Access: ${scope}.`;
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   const auth = req.headers.get("Authorization") ?? "";
-  const db = createClient(SUPABASE_URL, ANON_KEY, { global: { headers: { Authorization: auth } } });
+  // "View as" preview: the database honours this header only for allow-listed admins (private.view_as_admins).
+  const viewAsHeader = (req.headers.get("x-view-as") ?? "").trim();
+  const viewAs = /^[0-9a-f-]{36}$/i.test(viewAsHeader) ? viewAsHeader : "";
+  const db = createClient(SUPABASE_URL, ANON_KEY, { global: { headers: { Authorization: auth, ...(viewAs ? { "x-view-as": viewAs } : {}) } } });
 
   if (req.method === "GET") {
     return json({ ok: true, anthropic_key_set: Boolean(Deno.env.get("ANTHROPIC_API_KEY")) });
@@ -362,20 +366,24 @@ Deno.serve(async (req) => {
   // Who is asking? Only allow-listed, active app users get answers.
   const { data: userData } = await db.auth.getUser(auth.replace(/^Bearer\s+/i, ""));
   if (!userData?.user) return json({ error: "Please sign in." }, 401);
-  const { data: appUser } = await db.from("app_users").select("id, full_name, active").eq("auth_id", userData.user.id).maybeSingle();
-  if (!appUser?.active) return json({ error: "Your account is not enabled for the Vtool app." }, 403);
-  const { data: access } = await db.from("user_access").select("level, business_units(code)").eq("user_id", appUser.id);
+  const { data: who } = await db.rpc("whoami").maybeSingle();
+  if (!who?.real_id) return json({ error: "Your account is not enabled for the Vtool app." }, 403);
+  if (viewAs && who.effective_id !== viewAs) return json({ error: "You can't preview as another user." }, 403);
+  const previewing = who.effective_id !== who.real_id;
+  // From here on the app works exactly as the effective user would see it.
+  const appUser = { id: who.real_id as string, full_name: who.effective_name as string };
+  const { data: access } = await db.from("user_access").select("level, business_units(code)").eq("user_id", who.effective_id);
   const accessList = (access ?? []).map((a: any) => ({ level: a.level, bu: a.business_units?.code ?? null }));
   const me: Me = {
-    id: appUser.id,
-    full_name: appUser.full_name,
+    id: who.effective_id,
+    full_name: who.effective_name,
     level: accessList.some((a) => a.level === "global") ? "global" : accessList.some((a) => a.level === "country") ? "country" : accessList.length ? "hr" : null,
     access: accessList,
   };
 
   const audit = createClient(SUPABASE_URL, SERVICE_KEY);
   const log = (row: Record<string, unknown>) =>
-    audit.from("chat_audit").insert({ user_id: appUser.id, ...row }).then(() => {}, () => {});
+    audit.from("chat_audit").insert({ user_id: appUser.id, ...row, ...(previewing ? { tool_args: { ...((row.tool_args as any) ?? {}), viewing_as: who.effective_name } } : {}) }).then(() => {}, () => {});
 
   const body = await req.json().catch(() => null);
   if (body?.op === "cv") {
@@ -386,6 +394,7 @@ Deno.serve(async (req) => {
     log({ conversation_id: body.conversation_id ?? crypto.randomUUID(), kind: "tool_call", tool_name: "cv_download", tool_args: { id, name: r?.name }, row_count: r?.error ? 0 : 1 });
     return r?.error ? json({ error: r.error }, 502) : json({ name: r.name, mimeType: r.mimeType, data: r.data });
   }
+  if (body?.op && previewing) return json({ error: "Preview mode is read-only." }, 403);
   if (body?.op && !WRITES_ENABLED) return json({ error: "The app is read-only for now. Please send updates to Hagai." }, 403);
   if (body?.op) return await handleDecision(db, audit, me, String(body.op), String(body.change_id ?? ""));
   // Earlier turns come back from the browser. Their thinking blocks can be rejected as bound to another
@@ -433,7 +442,7 @@ Deno.serve(async (req) => {
             output_config: { effort: "high" },
             cache_control: { type: "ephemeral" },
             system: systemPrompt(me) + (rules.length ? "\n\nBusiness rules and corrections from Vtool management (always follow them):\n" + rules.map((r) => "- " + r).join("\n") : "") + `\nToday is ${new Date().toISOString().slice(0, 10)}.`,
-            tools,
+            tools: previewing ? readOnlyTools : tools,
             messages,
           });
           if (round > 0 && answer && !answer.endsWith("\n")) { answer += "\n\n"; send({ type: "delta", text: "\n\n" }); }
