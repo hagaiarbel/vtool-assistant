@@ -116,6 +116,14 @@ const tools: any[] = [
     },
   },
   {
+    name: "find_cv",
+    description: "Find a person's latest CV in Vtool's CV folders in Google Drive (Serbia, Greece and the shared folder; CV files are named like 'Vtool - <Name> - CV.docx'). " +
+      "Matching is fuzzy and ignores accents, so small spelling differences still match; if several people match, show them and ask which one. " +
+      "The newest version is picked by last-modified time. Every app user may see every CV. Put the returned download_link markdown in your reply exactly as given, so the user can click it. " +
+      "With an empty name and a limit it lists the most recently updated CVs.",
+    input_schema: { type: "object", properties: { name: { type: "string", description: "Person's name, full or partial" }, limit: { type: "integer", description: "Max people to return, default 5" } } },
+  },
+  {
     name: "people_pay",
     description: "Monthly cost, cost currency and bonus plan per person. Returns only people whose pay this user may see (Global: all; Country/HR: own business unit).",
     input_schema: { type: "object", properties: { name_contains: { type: "string" } } },
@@ -150,6 +158,83 @@ async function runTool(db: SupabaseClient, name: string, input: any): Promise<{ 
     return { result: rows, rows: rows.length };
   }
   return { result: { error: "Unknown tool" }, rows: 0 };
+}
+
+
+// ---- CVs: read through the Google Apps Script bridge, which only opens the three CV folders ----
+let cvCache: { at: number; files: any[] } | null = null;
+async function cvBridge(svc: SupabaseClient, payload: Record<string, unknown>) {
+  const [{ data: url }, { data: secret }] = await Promise.all([
+    svc.rpc("app_config_get", { k: "cv_bridge_url" }),
+    svc.rpc("app_config_get", { k: "cv_bridge_secret" }),
+  ]);
+  if (!url || !secret) return { error: "The CV folders are not connected yet." };
+  const r = await fetch(String(url), { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ ...payload, secret }), redirect: "follow" });
+  const t = await r.text();
+  try { return JSON.parse(t); } catch { return { error: "The CV bridge returned an unexpected answer (HTTP " + r.status + ")." }; }
+}
+async function cvList(svc: SupabaseClient): Promise<any[] | { error: string }> {
+  if (cvCache && Date.now() - cvCache.at < 5 * 60_000) return cvCache.files;
+  const r: any = await cvBridge(svc, { op: "list" });
+  if (r?.error || !Array.isArray(r?.files)) return { error: r?.error ?? "Could not list CVs." };
+  cvCache = { at: Date.now(), files: r.files };
+  return r.files;
+}
+const fold = (x: string) => x.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+  .replace(/ł/g, "l").replace(/đ/g, "dj").replace(/ß/g, "ss").replace(/[^a-z\s]/g, " ").replace(/\s+/g, " ").trim();
+function cvPerson(title: string) {
+  const old = /^\s*old version/i.test(title);
+  const t = title.replace(/\.(docx?|pdf|odt)$/i, "").replace(/_/g, " ").replace(/^\s*old version\s*[-–—:]?\s*/i, "");
+  const parts = t.split(/\s[-–—]\s|\s*[-–—]\s+|\s+[-–—]\s*/).map((x) => x.trim()).filter(Boolean)
+    .filter((x) => !/^(vtool|cv|resume|curriculum vitae|new|old|updated|draft)$/i.test(x));
+  const name = (parts[0] ?? t).replace(/\b(cv|resume|vtool|20\d\d)\b/ig, "").replace(/\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
+  return { name, key: fold(name), old };
+}
+function lev(a: string, b: string) {
+  const d = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = d[0]; d[0] = i;
+    for (let j = 1; j <= b.length; j++) { const tmp = d[j]; d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1)); prev = tmp; }
+  }
+  return d[b.length];
+}
+const sim = (a: string, b: string) => (a.length + b.length === 0 ? 0 : 1 - lev(a, b) / Math.max(a.length, b.length));
+function nameScore(query: string, key: string) {
+  const q = fold(query).split(" ").filter(Boolean), n = key.split(" ").filter(Boolean);
+  if (!q.length || !n.length) return 0;
+  const per = q.map((t) => Math.max(...n.map((m) => (m.startsWith(t) && t.length >= 3 ? 0.95 : sim(t, m)))));
+  return Math.max(per.reduce((x, y) => x + y, 0) / per.length, sim(q.join(" "), key));
+}
+async function findCv(svc: SupabaseClient, input: any) {
+  const files = await cvList(svc);
+  if (!Array.isArray(files)) return files;
+  const query = String(input?.name ?? "").trim();
+  const people = new Map<string, any>();
+  for (const f of files) {
+    const p = cvPerson(f.name);
+    if (!p.key) continue;
+    const g = people.get(p.key) ?? { name: p.name, files: [] as any[] };
+    g.files.push({ ...f, old: p.old });
+    people.set(p.key, g);
+  }
+  const ranked = [...people.entries()]
+    .map(([key, g]) => ({ key, g, score: query ? nameScore(query, key) : 1 }))
+    .filter((x) => x.score >= 0.72)
+    .sort((a, b) => b.score - a.score || (query ? 0 : String(b.g.files.map((f: any) => f.modified).sort().at(-1)).localeCompare(String(a.g.files.map((f: any) => f.modified).sort().at(-1)))))
+    .slice(0, Number(input?.limit) > 0 ? Math.min(Number(input.limit), 50) : 5);
+  return {
+    matches: ranked.map(({ g, score }) => {
+      const sorted = g.files.sort((a: any, b: any) => (a.old === b.old ? b.modified.localeCompare(a.modified) : a.old ? 1 : -1));
+      const latest = sorted[0];
+      return {
+        person: g.name, match: Math.round(score * 100) + "%", latest_file: latest.name, modified: latest.modified.slice(0, 10),
+        folder: latest.area + (latest.folder && latest.folder !== latest.area ? " / " + latest.folder : ""),
+        download_link: `[Download CV](#cv:${latest.id})`,
+        older_versions: sorted.slice(1).map((f: any) => ({ file: f.name, modified: f.modified.slice(0, 10), download_link: `[download](#cv:${f.id})` })),
+      };
+    }),
+    total_cvs: people.size,
+  };
 }
 
 type Me = { id: string; full_name: string; level: string | null; access: { level: string; bu: string | null }[] };
@@ -288,6 +373,14 @@ Deno.serve(async (req) => {
     audit.from("chat_audit").insert({ user_id: appUser.id, ...row }).then(() => {}, () => {});
 
   const body = await req.json().catch(() => null);
+  if (body?.op === "cv") {
+    const id = String(body.id ?? "");
+    const files = await cvList(audit);
+    if (!Array.isArray(files) || !files.some((f: any) => f.id === id)) return json({ error: "CV not found." }, 404);
+    const r: any = await cvBridge(audit, { op: "get", id });
+    log({ conversation_id: body.conversation_id ?? crypto.randomUUID(), kind: "tool_call", tool_name: "cv_download", tool_args: { id, name: r?.name }, row_count: r?.error ? 0 : 1 });
+    return r?.error ? json({ error: r.error }, 502) : json({ name: r.name, mimeType: r.mimeType, data: r.data });
+  }
   if (body?.op) return await handleDecision(db, audit, me, String(body.op), String(body.change_id ?? ""));
   // Earlier turns come back from the browser. Their thinking blocks can be rejected as bound to another
   // conversation (e.g. after a fallback model or a new function version), so drop them from past turns.
@@ -355,7 +448,7 @@ Deno.serve(async (req) => {
             return await finish("Sorry, I couldn't put an answer together for that. Could you say a bit more about what you need?");
           }
 
-          send({ type: "status", text: "Working on " + [...new Set(calls.map((c: any) => c.name === "propose_change" ? "the update" : c.name === "run_sql" ? (c.input?.purpose || "an analysis") : c.name === "remember_rule" ? "saving the rule" : LABELS[c.input?.table] ?? (c.name === "people_pay" ? "pay" : "data")))].join(", ") + "…" });
+          send({ type: "status", text: "Working on " + [...new Set(calls.map((c: any) => c.name === "propose_change" ? "the update" : c.name === "run_sql" ? (c.input?.purpose || "an analysis") : c.name === "remember_rule" ? "saving the rule" : c.name === "find_cv" ? "the CV folders" : LABELS[c.input?.table] ?? (c.name === "people_pay" ? "pay" : "data")))].join(", ") + "…" });
           const results = await Promise.all(calls.map(async (c: any) => {
             if (c.name === "propose_change") {
               const p: any = await proposeChange(db, audit, me, conversationId, c.input);
@@ -369,6 +462,11 @@ Deno.serve(async (req) => {
               const { error } = await db.from("assistant_rules").insert({ rule: String(c.input?.rule ?? "").slice(0, 1000), created_by: me.id });
               log({ conversation_id: conversationId, kind: "tool_call", tool_name: c.name, tool_args: c.input, row_count: error ? 0 : 1 });
               return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify(error ? { error: error.message } : { saved: true }), is_error: Boolean(error) };
+            }
+            if (c.name === "find_cv") {
+              const r: any = await findCv(audit, c.input);
+              log({ conversation_id: conversationId, kind: "tool_call", tool_name: c.name, tool_args: c.input, row_count: r?.matches?.length ?? 0 });
+              return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify(r).slice(0, 60_000), is_error: Boolean(r?.error) };
             }
             const { result, rows } = await runTool(db, c.name, c.input);
             log({ conversation_id: conversationId, kind: "tool_call", tool_name: c.name, tool_args: c.input, row_count: rows });

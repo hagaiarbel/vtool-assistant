@@ -234,6 +234,29 @@ async function ask(text) {
   } finally { $("send").disabled = false; save(); }
 }
 
+// CV download links in answers look like #cv:<fileId>. Fetch the file through the chat function and save it.
+$("log").addEventListener("click", async (e) => {
+  const a = e.target.closest('a[href^="#cv:"]');
+  if (!a) return;
+  e.preventDefault();
+  const label = a.textContent; a.textContent = "Downloading…";
+  try {
+    const { data: { session } } = await sb.auth.getSession();
+    const res = await fetch(SUPABASE_URL + "/functions/v1/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: PUBLISHABLE_KEY, Authorization: "Bearer " + session.access_token },
+      body: JSON.stringify({ op: "cv", id: a.getAttribute("href").slice(4), conversation_id: conversationId }),
+    });
+    const j = await res.json();
+    if (!res.ok || j.error) throw new Error(j.error || "HTTP " + res.status);
+    const bytes = Uint8Array.from(atob(j.data), (c) => c.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bytes], { type: j.mimeType || "application/octet-stream" }));
+    const dl = document.createElement("a"); dl.href = url; dl.download = j.name || "CV"; document.body.appendChild(dl); dl.click(); dl.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    a.textContent = label;
+  } catch (err) { a.textContent = label + " (failed: " + (err.message || err) + ")"; }
+});
+
 $("askForm").onsubmit = (e) => { e.preventDefault(); const t = $("q").value.trim(); if (t) { $("q").value = ""; ask(t); } };
 $("q").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("askForm").requestSubmit(); } });
 </script>
