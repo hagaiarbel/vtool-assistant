@@ -50,7 +50,7 @@
   </section>
   <section id="chat" hidden>
     <div id="approvals" hidden></div>
-    <div id="log"><div class="msg bot muted">Ask about billing, P&amp;L, cash flow, budgets, leads, recruitment or people, or tell me an update (for example &quot;AMD lead moved to negotiation&quot;). You'll confirm every change before it's saved. You only see data your access allows.</div></div>
+    <div id="log"><div class="msg bot muted">Ask about billing, P&amp;L, cash flow, budgets, leads, recruitment, people or CVs (for example &quot;send me Nikola Jurisic's latest CV&quot;). You only see data your access allows. For now the app is read-only: please send updates to Hagai.</div></div>
   </section>
 </main>
 <form class="ask" id="askForm" hidden><div>
@@ -168,8 +168,10 @@ function proposalCard(c) {
   return d;
 }
 
+const WRITES_ENABLED = false; // read-only for now (decided 16 Dec 2026); the server and database also refuse writes
 async function loadApprovals() {
   const box = $("approvals");
+  if (!WRITES_ENABLED) { box.hidden = true; return; }
   const { data: level } = await sb.rpc("my_level");
   if (level !== "global") { box.hidden = true; return; }
   const { data } = await sb.from("pending_changes").select("id,created_at,table_name,action,summary,before,values,requested_by,app_users!pending_changes_requested_by_fkey(full_name)").eq("status", "awaiting_approval").order("created_at");

@@ -9,6 +9,9 @@ const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const MODEL = "claude-opus-5-5";
 const MAX_TOOL_ROUNDS = 25;
+// Hagai (16 Dec 2026): for now the app is read-only. Only the project agent updates the database.
+// The database also refuses writes from app users, so this flag alone cannot turn writing back on.
+const WRITES_ENABLED = false;
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -52,7 +55,7 @@ const WRITABLE: Record<string, { finance: boolean }> = {
 const LOCKED = new Set(["id", "created_at", "updated_at", "monday_item_id", "monday_update_id", "monday_board", "monday_group", "monday_fields", "source_row"]);
 const PEOPLE_COLS = "id,full_name,email,kind,business_unit_id,employer_entity_id,start_date,end_date,app_user_id";
 
-const tools: any[] = [
+const allTools: any[] = [
   {
     name: "query_table",
     description:
@@ -129,6 +132,8 @@ const tools: any[] = [
     input_schema: { type: "object", properties: { name_contains: { type: "string" } } },
   },
 ];
+
+const tools = allTools.filter((t) => WRITES_ENABLED || (t.name !== "propose_change" && t.name !== "remember_rule"));
 
 async function runTool(db: SupabaseClient, name: string, input: any): Promise<{ result: unknown; rows: number }> {
   if (name === "query_table") {
@@ -339,8 +344,8 @@ Data rules
 - Notes copied from Monday can be stale. When a status relies only on a Monday note, say so.
 - Amounts: say the currency. The P&L, budget and cash-flow views are in EUR. The ledger is in each row's own currency; convert with fx_rates when you add currencies together.
 - Work like an analyst: use run_sql for joins and totals, check a figure from a second angle when it matters (for example ledger revenue against the P&L view or the budget), and run independent lookups in parallel. Mention briefly what you checked.
-- When the user teaches you a lasting rule or corrects how the business works, apply it now and, if they are Global, save it with remember_rule.
-- Updates: when the user reports news or asks to change data (a lead stage, a note, a candidate's status, a ledger row), find the row, then call propose_change once per change. Never say a change is saved: tell the user to confirm the card, and for finance changes by Country users, that a Global approver must also approve it.
+- When the user teaches you a lasting rule or corrects how the business works, apply it for the rest of this conversation.${WRITES_ENABLED ? " If they are Global, save it with remember_rule." : ""}
+${WRITES_ENABLED ? "- Updates: when the user reports news or asks to change data (a lead stage, a note, a candidate's status, a ledger row), find the row, then call propose_change once per change. Never say a change is saved: tell the user to confirm the card, and for finance changes by Country users, that a Global approver must also approve it." : "- The app is read-only for now: you cannot change any data or save rules. When the user reports news, asks to change data, or teaches you a lasting rule, say plainly that updates go through Hagai for now and suggest they send it to him. Never claim anything was saved."}
 
 The signed-in user is ${me.full_name}. Access: ${scope}.`;
 }
@@ -381,6 +386,7 @@ Deno.serve(async (req) => {
     log({ conversation_id: body.conversation_id ?? crypto.randomUUID(), kind: "tool_call", tool_name: "cv_download", tool_args: { id, name: r?.name }, row_count: r?.error ? 0 : 1 });
     return r?.error ? json({ error: r.error }, 502) : json({ name: r.name, mimeType: r.mimeType, data: r.data });
   }
+  if (body?.op && !WRITES_ENABLED) return json({ error: "The app is read-only for now. Please send updates to Hagai." }, 403);
   if (body?.op) return await handleDecision(db, audit, me, String(body.op), String(body.change_id ?? ""));
   // Earlier turns come back from the browser. Their thinking blocks can be rejected as bound to another
   // conversation (e.g. after a fallback model or a new function version), so drop them from past turns.
