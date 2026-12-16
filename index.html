@@ -53,7 +53,7 @@
   <section id="chat" hidden>
     <div id="preview" hidden></div>
     <div id="approvals" hidden></div>
-    <div id="log"><div class="msg bot muted">Ask about billing, P&amp;L, cash flow, budgets, leads, recruitment, people or CVs (for example &quot;send me Nikola Jurisic's latest CV&quot;). You only see data your access allows. For now the app is read-only: please send updates to Hagai.</div></div>
+    <div id="log"><div class="msg bot muted">Ask about billing, P&amp;L, cash flow, budgets, leads, recruitment, people or CVs (for example &quot;send me Nikola Jurisic's latest CV&quot;), or tell me an update. You confirm every change before it's saved, and you can only change what your permissions allow. Ask &quot;what are my permissions?&quot; to see them.</div></div>
   </section>
 </main>
 <form class="ask" id="askForm" hidden><div>
@@ -80,7 +80,7 @@ const save = () => { try { if (storeKey && !viewAs) localStorage.setItem(storeKe
 function restore(email) {
   storeKey = "vtool-chat:" + email;
   const saved = JSON.parse(localStorage.getItem(storeKey) || "null");
-  if (saved?.messages?.length) { messages = saved.messages; conversationId = saved.conversationId; $("log").innerHTML = saved.html; $("log").querySelectorAll(".change button").forEach((b) => b.disabled = true); }
+  if (saved?.messages?.length) { messages = saved.messages; conversationId = saved.conversationId; $("log").innerHTML = saved.html; $("log").querySelectorAll(".change button").forEach((b) => b.disabled = true); $("log").querySelectorAll(".fb").forEach((r) => r.remove()); }
 }
 function newChat() {
   messages = []; conversationId = null;
@@ -201,7 +201,7 @@ function proposalCard(c) {
   return d;
 }
 
-const WRITES_ENABLED = false; // read-only for now (decided 16 Dec 2026); the server and database also refuse writes
+const WRITES_ENABLED = false; // no approval step for now (Hagai, 16 Dec 2026), so the approvals panel stays hidden
 async function loadApprovals() {
   const box = $("approvals");
   if (!WRITES_ENABLED) { box.hidden = true; return; }
@@ -256,7 +256,7 @@ async function ask(text) {
         else if (ev.type === "status" && !answer) { out.textContent = ev.text; }
         else if (ev.type === "status") { render(); out.insertAdjacentHTML("beforeend", '<p class="muted">' + DOMPurify.sanitize(ev.text) + "</p>"); }
         else if (ev.type === "proposal") { out.after(proposalCard(ev.change)); }
-        else if (ev.type === "done") { messages = ev.messages; conversationId = ev.conversation_id; done = true; render(); loadApprovals(); }
+        else if (ev.type === "done") { messages = ev.messages; conversationId = ev.conversation_id; done = true; render(); loadApprovals(); out.after(feedbackRow(text, answer)); }
         else if (ev.type === "error") throw new Error(ev.text);
       }
       out.scrollIntoView({ block: "end" });
@@ -291,6 +291,22 @@ $("log").addEventListener("click", async (e) => {
     a.textContent = label;
   } catch (err) { a.textContent = label + " (failed: " + (err.message || err) + ")"; }
 });
+
+// Thumbs up/down under each answer. Feedback goes to a review queue; Hagai decides what becomes a rule.
+function feedbackRow(question, answerText) {
+  const row = document.createElement("div");
+  row.className = "muted fb"; row.style.fontSize = "13px"; row.style.margin = "-4px 0 12px";
+  row.innerHTML = 'Was this helpful? <button class="link">👍</button> <button class="link">👎</button>';
+  const [up, down] = row.querySelectorAll("button");
+  const send = async (rating, comment) => {
+    const { error } = await sb.rpc("submit_feedback", { p_rating: rating, p_comment: comment, p_question: question, p_answer: answerText, p_conversation: conversationId });
+    row.textContent = error ? "Couldn't send feedback: " + error.message : rating === "up" ? "Thanks!" : "Thanks. Hagai will review it.";
+    save();
+  };
+  up.onclick = () => send("up", null);
+  down.onclick = () => { const c = prompt("What was wrong or missing?"); if (c !== null) send("down", c); };
+  return row;
+}
 
 $("askForm").onsubmit = (e) => { e.preventDefault(); const t = $("q").value.trim(); if (t) { $("q").value = ""; ask(t); } };
 $("q").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("askForm").requestSubmit(); } });

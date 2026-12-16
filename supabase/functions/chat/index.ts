@@ -9,9 +9,11 @@ const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const MODEL = "claude-opus-5-5";
 const MAX_TOOL_ROUNDS = 25;
-// Hagai (16 Dec 2026): for now the app is read-only. Only the project agent updates the database.
-// The database also refuses writes from app users, so this flag alone cannot turn writing back on.
-const WRITES_ENABLED = false;
+// Hagai (16 Dec 2026): users may change data again, strictly per the permission table in the database
+// (public.can_change / who_can_change). Every change still needs the user's confirm click and is logged.
+const WRITES_ENABLED = true;
+// Hagai chose no extra approval step for now; the database alone decides who may change what.
+const COUNTRY_FINANCE_NEEDS_APPROVAL = false;
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -53,6 +55,7 @@ const WRITABLE: Record<string, { finance: boolean }> = {
   assignment_months: { finance: true }, cost_lines: { finance: true },
 };
 const LOCKED = new Set(["id", "created_at", "updated_at", "monday_item_id", "monday_update_id", "monday_board", "monday_group", "monday_fields", "source_row"]);
+const PAY_FIELDS = new Set(["monthly_cost", "cost_currency", "bonus_plan"]);
 const PEOPLE_COLS = "id,full_name,email,kind,business_unit_id,employer_entity_id,start_date,end_date,app_user_id";
 
 const allTools: any[] = [
@@ -95,9 +98,14 @@ const allTools: any[] = [
     input_schema: { type: "object", properties: { sql: { type: "string" }, purpose: { type: "string", description: "Short note on what this query checks" } }, required: ["sql"] },
   },
   {
-    name: "remember_rule",
-    description: "Save a lasting business rule or correction the user just taught you (for example how a cost is split, or which data to trust), so every future conversation follows it. Only Global users can save rules; for others, say the rule needs a Global manager.",
-    input_schema: { type: "object", properties: { rule: { type: "string", description: "The rule in one or two plain sentences" } }, required: ["rule"] },
+    name: "send_feedback",
+    description: "Record the user's correction or complaint about your answers (for example a wrong assumption, a missing source, or how the business really works) in the review queue. Hagai reviews it and may turn it into a rule for everyone. Use it whenever the user corrects you or says an answer is not good enough, then tell them it was passed on.",
+    input_schema: { type: "object", properties: { correction: { type: "string", description: "What was wrong and what is right, in the user's terms" }, question: { type: "string", description: "The question it relates to" } }, required: ["correction"] },
+  },
+  {
+    name: "my_permissions",
+    description: "The signed-in user's own permissions: their access levels, what they can see, and what they can change (and which business units). Use it when the user asks what they can see or do, or before explaining why a change isn't allowed.",
+    input_schema: { type: "object", properties: {} },
   },
   {
     name: "propose_change",
@@ -133,8 +141,8 @@ const allTools: any[] = [
   },
 ];
 
-const readOnlyTools = allTools.filter((t) => t.name !== "propose_change" && t.name !== "remember_rule");
-const tools = allTools.filter((t) => WRITES_ENABLED || (t.name !== "propose_change" && t.name !== "remember_rule"));
+const readOnlyTools = allTools.filter((t) => t.name !== "propose_change");
+const tools = allTools.filter((t) => WRITES_ENABLED || t.name !== "propose_change");
 
 async function runTool(db: SupabaseClient, name: string, input: any): Promise<{ result: unknown; rows: number }> {
   if (name === "query_table") {
@@ -155,6 +163,11 @@ async function runTool(db: SupabaseClient, name: string, input: any): Promise<{ 
     const { data, error } = await db.rpc("run_sql", { query: String(input?.sql ?? "") });
     if (error) return { result: { error: error.message }, rows: 0 };
     return { result: data, rows: Array.isArray(data) ? data.length : 0 };
+  }
+  if (name === "my_permissions") {
+    const { data, error } = await db.rpc("my_permissions");
+    if (error) return { result: { error: error.message }, rows: 0 };
+    return { result: data, rows: 1 };
   }
   if (name === "people_pay") {
     const { data, error } = await db.rpc("people_pay");
@@ -251,6 +264,8 @@ async function proposeChange(db: SupabaseClient, svc: SupabaseClient, me: Me, co
   if (!cfg) return { error: "That table can't be changed from the chat." };
   if (!["insert", "update"].includes(action)) return { error: "Action must be insert or update." };
   const values: Record<string, unknown> = {};
+  const payAsked = Object.keys(input.values ?? {}).filter((k) => PAY_FIELDS.has(k));
+  if (payAsked.length) return { error: "Pay fields can't be changed in the app.", not_allowed: true, who_can_change: "Hagai (through the Vtool agent)", tell_user: "Pay changes go through Hagai. Please talk to him." };
   for (const [k, v] of Object.entries(input.values ?? {})) if (!LOCKED.has(k)) values[k] = v;
   if (table.endsWith("_activities") && action === "insert") {
     values.author ??= me.full_name;
@@ -266,18 +281,29 @@ async function proposeChange(db: SupabaseClient, svc: SupabaseClient, me: Me, co
     before = data as Record<string, unknown>;
   }
 
+  // Strict permission check, per table and business unit, before anything is proposed.
+  const buFor = (v: Record<string, unknown> | null) => (v?.business_unit_id != null ? Number(v.business_unit_id) : null);
+  const checkBus = [...new Set([buFor(before), buFor(values)].filter((x) => x !== null))] as number[];
+  for (const b of checkBus.length ? checkBus : [null]) {
+    const { data: ok } = await db.rpc("can_change", { p_table: table, p_bu: b });
+    if (!ok) {
+      const { data: who } = await db.rpc("who_can_change", { p_table: table, p_bu: b });
+      return {
+        error: "Not allowed: you don't have permission for this change.", not_allowed: true,
+        who_can_change: who ?? "Hagai",
+        tell_user: `Say clearly that they don't have permission for this change, that ${who ?? "Hagai"} can make it, and that they should talk to Hagai about it.`,
+      };
+    }
+  }
+
   let bu: number | null = null, needsApproval = false;
   if (cfg.finance) {
     const bus = new Set<number>();
     if (before?.business_unit_id != null) bus.add(Number(before.business_unit_id));
     if (values.business_unit_id != null) bus.add(Number(values.business_unit_id));
     if (bus.size === 0) return { error: "business_unit_id is required for finance rows." };
-    for (const b of bus) {
-      const { data: ok } = await db.rpc("can_write_bu", { bu: b });
-      if (!ok) return { error: "You can only change finance rows of your own business unit." };
-    }
     bu = Number(values.business_unit_id ?? before?.business_unit_id);
-    needsApproval = me.level !== "global";
+    needsApproval = COUNTRY_FINANCE_NEEDS_APPROVAL && me.level !== "global";
   }
 
   const beforeShown = before ? Object.fromEntries(Object.keys(values).map((k) => [k, before![k] ?? null])) : null;
@@ -345,8 +371,9 @@ Data rules
 - Notes copied from Monday can be stale. When a status relies only on a Monday note, say so.
 - Amounts: say the currency. The P&L, budget and cash-flow views are in EUR. The ledger is in each row's own currency; convert with fx_rates when you add currencies together.
 - Work like an analyst: use run_sql for joins and totals, check a figure from a second angle when it matters (for example ledger revenue against the P&L view or the budget), and run independent lookups in parallel. Mention briefly what you checked.
-- When the user teaches you a lasting rule or corrects how the business works, apply it for the rest of this conversation.${WRITES_ENABLED ? " If they are Global, save it with remember_rule." : ""}
-${WRITES_ENABLED ? "- Updates: when the user reports news or asks to change data (a lead stage, a note, a candidate's status, a ledger row), find the row, then call propose_change once per change. Never say a change is saved: tell the user to confirm the card, and for finance changes by Country users, that a Global approver must also approve it." : "- The app is read-only for now: you cannot change any data or save rules. When the user reports news, asks to change data, or teaches you a lasting rule, say plainly that updates go through Hagai for now and suggest they send it to him. Never claim anything was saved."}
+- When the user corrects you or says an answer isn't good enough, apply the correction for the rest of this conversation and record it with send_feedback, so Hagai can review it and make it a rule for everyone. Tell the user it was passed on.
+- Permissions: when the user asks what they can see or change, call my_permissions and answer from it in a short table.
+${WRITES_ENABLED ? "- Updates: when the user reports news or asks to change data (a lead stage, a note, a candidate's status, an employee detail, a billing or cost row), find the row, then call propose_change once per change. The app checks permissions strictly. If propose_change says not_allowed, tell the user plainly that they don't have permission for that change, name who_can_change, and advise them to talk to Hagai about it. Never say a change is saved: tell the user to confirm the card. Pay, budgets, contracts, invoices, cash, FX, users and access can't be changed in the app: say Hagai handles them." : "- The app is read-only for now: you cannot change any data. When the user reports news or asks to change data, say plainly that updates go through Hagai for now. Never claim anything was saved."}
 
 The signed-in user is ${me.full_name}. Access: ${scope}.`;
 }
@@ -463,7 +490,7 @@ Deno.serve(async (req) => {
             return await finish("Sorry, I couldn't put an answer together for that. Could you say a bit more about what you need?");
           }
 
-          send({ type: "status", text: "Working on " + [...new Set(calls.map((c: any) => c.name === "propose_change" ? "the update" : c.name === "run_sql" ? (c.input?.purpose || "an analysis") : c.name === "remember_rule" ? "saving the rule" : c.name === "find_cv" ? "the CV folders" : LABELS[c.input?.table] ?? (c.name === "people_pay" ? "pay" : "data")))].join(", ") + "…" });
+          send({ type: "status", text: "Working on " + [...new Set(calls.map((c: any) => c.name === "propose_change" ? "the update" : c.name === "run_sql" ? (c.input?.purpose || "an analysis") : c.name === "send_feedback" ? "passing on your feedback" : c.name === "my_permissions" ? "your permissions" : c.name === "find_cv" ? "the CV folders" : LABELS[c.input?.table] ?? (c.name === "people_pay" ? "pay" : "data")))].join(", ") + "…" });
           const results = await Promise.all(calls.map(async (c: any) => {
             if (c.name === "propose_change") {
               const p: any = await proposeChange(db, audit, me, conversationId, c.input);
@@ -472,11 +499,10 @@ Deno.serve(async (req) => {
               const content = p.error ? JSON.stringify(p) : JSON.stringify({ proposed: true, change_id: p.change_id, needs_approval: p.needs_approval, note: "Shown to the user as a card. Not saved until they click Confirm." });
               return { type: "tool_result", tool_use_id: c.id, content, is_error: Boolean(p.error) };
             }
-            if (c.name === "remember_rule") {
-              if (me.level !== "global") return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify({ error: "Only Global users can save rules." }), is_error: true };
-              const { error } = await db.from("assistant_rules").insert({ rule: String(c.input?.rule ?? "").slice(0, 1000), created_by: me.id });
+            if (c.name === "send_feedback") {
+              const { error } = await db.rpc("submit_feedback", { p_rating: "correction", p_comment: String(c.input?.correction ?? ""), p_question: String(c.input?.question ?? ""), p_answer: null, p_conversation: conversationId });
               log({ conversation_id: conversationId, kind: "tool_call", tool_name: c.name, tool_args: c.input, row_count: error ? 0 : 1 });
-              return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify(error ? { error: error.message } : { saved: true }), is_error: Boolean(error) };
+              return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify(error ? { error: error.message } : { sent: true, note: "Queued for Hagai's review. Apply the correction for the rest of this conversation." }), is_error: Boolean(error) };
             }
             if (c.name === "find_cv") {
               const r: any = await findCv(audit, c.input);
