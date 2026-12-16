@@ -126,7 +126,12 @@ async function setupViewAs(session) {
     $("preview").hidden = !viewAs;
     $("preview").innerHTML = viewAs ? "<b>Preview mode:</b> you see exactly what " + DOMPurify.sanitize(viewAsName) + " sees. Read-only. This chat isn't saved." : "";
   };
-  $("who").append(" · "); $("who").appendChild(sel);
+  // show() can run several times in a row (sign-in events), so keep exactly one menu.
+  document.getElementById("viewAsWrap")?.remove();
+  const wrap = document.createElement("span");
+  wrap.id = "viewAsWrap";
+  wrap.append(" · ", sel);
+  $("who").appendChild(wrap);
 }
 
 sb.auth.onAuthStateChange((_e, session) => show(session));
