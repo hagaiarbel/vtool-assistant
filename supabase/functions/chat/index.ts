@@ -99,8 +99,17 @@ const allTools: any[] = [
   },
   {
     name: "send_feedback",
-    description: "Record the user's correction or complaint about your answers (for example a wrong assumption, a missing source, or how the business really works) in the review queue. Hagai reviews it and may turn it into a rule for everyone. Use it whenever the user corrects you or says an answer is not good enough, then tell them it was passed on.",
-    input_schema: { type: "object", properties: { correction: { type: "string", description: "What was wrong and what is right, in the user's terms" }, question: { type: "string", description: "The question it relates to" } }, required: ["correction"] },
+    description: "Send the user's feedback or new information to the admin (Hagai) for approval. Once approved, it becomes knowledge the app uses for everyone. Use kind 'correction' when the user corrects you or says an answer wasn't good enough (a wrong assumption, a missing source, a better way to answer). Use kind 'new_info' when the user teaches you something about the business that isn't a data change they can make with propose_change (how a customer works, who decides what, a process, a fact that has no table), or a data fix they are not allowed to make. Always draft proposed_rule: one short, general instruction or fact, written so the app can follow it in future answers for any user, without names of this chat. After sending, tell the user in one short line that it was sent for admin approval.",
+    input_schema: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["correction", "new_info"] },
+        feedback: { type: "string", description: "What the user said: what was wrong and what is right, or the new information, in their terms" },
+        proposed_rule: { type: "string", description: "The rule or fact to add to the app's knowledge if approved (one or two sentences)" },
+        question: { type: "string", description: "The question it relates to, if any" },
+      },
+      required: ["kind", "feedback", "proposed_rule"],
+    },
   },
   {
     name: "my_permissions",
@@ -371,9 +380,9 @@ Data rules
 - Notes copied from Monday can be stale. When a status relies only on a Monday note, say so.
 - Amounts: say the currency. The P&L, budget and cash-flow views are in EUR. The ledger is in each row's own currency; convert with fx_rates when you add currencies together.
 - Work like an analyst: use run_sql for joins and totals, check a figure from a second angle when it matters (for example ledger revenue against the P&L view or the budget), and run independent lookups in parallel. Mention briefly what you checked.
-- When the user corrects you or says an answer isn't good enough, apply the correction for the rest of this conversation and record it with send_feedback, so Hagai can review it and make it a rule for everyone. Tell the user it was passed on.
+- Feedback and new information: when the user corrects you, says an answer isn't good enough, or teaches you something about the business, apply it for the rest of this conversation and call send_feedback once (kind correction or new_info, with a proposed_rule). Then say in one short line: "Sent for admin approval." Do not claim it is already part of the app's knowledge.
 - Permissions: when the user asks what they can see or change, call my_permissions and answer from it in a short table.
-${WRITES_ENABLED ? "- Updates: when the user reports news or asks to change data (a lead stage, a note, a candidate's status, an employee detail, a billing or cost row), find the row, then call propose_change once per change. The app checks permissions strictly. If propose_change says not_allowed, tell the user plainly that they don't have permission for that change, name who_can_change, and advise them to talk to Hagai about it. Never say a change is saved: tell the user to confirm the card. Pay, budgets, contracts, invoices, cash, FX, users and access can't be changed in the app: say Hagai handles them." : "- The app is read-only for now: you cannot change any data. When the user reports news or asks to change data, say plainly that updates go through Hagai for now. Never claim anything was saved."}
+${WRITES_ENABLED ? "- Updates: when the user reports news or asks to change data (a lead stage, a note, a candidate's status, an employee detail, a billing or cost row), find the row, then call propose_change once per change. The app checks permissions strictly. If propose_change says not_allowed, tell the user plainly that they don't have permission for that change, name who_can_change, and advise them to talk to Hagai about it; offer to send it as new information for admin approval with send_feedback. Never say a change is saved: tell the user to confirm the card. Pay, budgets, contracts, invoices, cash, FX, users and access can't be changed in the app: say Hagai handles them." : "- The app is read-only for now: you cannot change any data. When the user reports news or asks to change data, say plainly that updates go through Hagai for now. Never claim anything was saved."}
 
 The signed-in user is ${me.full_name}. Access: ${scope}.`;
 }
@@ -490,7 +499,7 @@ Deno.serve(async (req) => {
             return await finish("Sorry, I couldn't put an answer together for that. Could you say a bit more about what you need?");
           }
 
-          send({ type: "status", text: "Working on " + [...new Set(calls.map((c: any) => c.name === "propose_change" ? "the update" : c.name === "run_sql" ? (c.input?.purpose || "an analysis") : c.name === "send_feedback" ? "passing on your feedback" : c.name === "my_permissions" ? "your permissions" : c.name === "find_cv" ? "the CV folders" : LABELS[c.input?.table] ?? (c.name === "people_pay" ? "pay" : "data")))].join(", ") + "…" });
+          send({ type: "status", text: "Working on " + [...new Set(calls.map((c: any) => c.name === "propose_change" ? "the update" : c.name === "run_sql" ? (c.input?.purpose || "an analysis") : c.name === "send_feedback" ? "sending your feedback for approval" : c.name === "my_permissions" ? "your permissions" : c.name === "find_cv" ? "the CV folders" : LABELS[c.input?.table] ?? (c.name === "people_pay" ? "pay" : "data")))].join(", ") + "…" });
           const results = await Promise.all(calls.map(async (c: any) => {
             if (c.name === "propose_change") {
               const p: any = await proposeChange(db, audit, me, conversationId, c.input);
@@ -500,9 +509,11 @@ Deno.serve(async (req) => {
               return { type: "tool_result", tool_use_id: c.id, content, is_error: Boolean(p.error) };
             }
             if (c.name === "send_feedback") {
-              const { error } = await db.rpc("submit_feedback", { p_rating: "correction", p_comment: String(c.input?.correction ?? ""), p_question: String(c.input?.question ?? ""), p_answer: null, p_conversation: conversationId });
+              const kind = c.input?.kind === "new_info" ? "info" : "correction";
+              const { data: fb, error } = await db.rpc("submit_feedback", { p_rating: kind, p_comment: String(c.input?.feedback ?? c.input?.correction ?? ""), p_question: String(c.input?.question ?? ""), p_answer: null, p_conversation: conversationId, p_proposed_rule: String(c.input?.proposed_rule ?? "") });
               log({ conversation_id: conversationId, kind: "tool_call", tool_name: c.name, tool_args: c.input, row_count: error ? 0 : 1 });
-              return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify(error ? { error: error.message } : { sent: true, note: "Queued for Hagai's review. Apply the correction for the rest of this conversation." }), is_error: Boolean(error) };
+              if (!error) send({ type: "feedback_sent", id: (fb as any)?.id, message: (fb as any)?.message });
+              return { type: "tool_result", tool_use_id: c.id, content: JSON.stringify(error ? { error: error.message } : { sent: true, status: "pending admin approval", note: "Tell the user in one short line: Sent for admin approval. Apply it for the rest of this conversation." }), is_error: Boolean(error) };
             }
             if (c.name === "find_cv") {
               const r: any = await findCv(audit, c.input);

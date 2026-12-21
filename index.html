@@ -35,6 +35,9 @@
   button.ghost { background:#fff; color:var(--ink); border:1px solid var(--line); }
   #approvals { margin-bottom:16px; }
   #preview { background:#fff4ce; border:1px solid #e0b100; border-radius:8px; padding:8px 12px; margin-bottom:12px; }
+  #fbq .item { border-top:1px solid var(--line); padding-top:12px; margin-top:12px; }
+  #fbq textarea { width:100%; height:70px; margin:6px 0; }
+  .sent { color:#067647; font-size:13px; margin:-4px 0 12px; }
   #viewAs { font:inherit; padding:2px 6px; border:1px solid var(--line); border-radius:6px; }
 </style>
 </head>
@@ -53,7 +56,8 @@
   <section id="chat" hidden>
     <div id="preview" hidden></div>
     <div id="approvals" hidden></div>
-    <div id="log"><div class="msg bot muted">Ask about billing, P&amp;L, cash flow, budgets, leads, recruitment, people or CVs (for example &quot;send me Nikola Jurisic's latest CV&quot;), or tell me an update. You confirm every change before it's saved, and you can only change what your permissions allow. Ask &quot;what are my permissions?&quot; to see them.</div></div>
+    <div id="fbq" class="card" hidden style="margin-bottom:16px"></div>
+    <div id="log"><div class="msg bot muted">Ask about billing, P&amp;L, cash flow, budgets, leads, recruitment, people or CVs (for example &quot;send me Nikola Jurisic's latest CV&quot;), or tell me an update. You confirm every change before it's saved, and you can only change what your permissions allow. Ask &quot;what are my permissions?&quot; to see them. You can also correct me or teach me something about the business. It goes to the admin for approval, and once approved I use it for everyone.</div></div>
   </section>
 </main>
 <form class="ask" id="askForm" hidden><div>
@@ -105,6 +109,7 @@ function show(session) {
     $("who").appendChild(b);
     loadApprovals();
     setupViewAs(session);
+    setupFeedbackQueue();
   }
 }
 async function setupViewAs(session) {
@@ -256,6 +261,7 @@ async function ask(text) {
         else if (ev.type === "status" && !answer) { out.textContent = ev.text; }
         else if (ev.type === "status") { render(); out.insertAdjacentHTML("beforeend", '<p class="muted">' + DOMPurify.sanitize(ev.text) + "</p>"); }
         else if (ev.type === "proposal") { out.after(proposalCard(ev.change)); }
+        else if (ev.type === "feedback_sent") { const n = document.createElement("div"); n.className = "sent"; n.textContent = "📨 Sent for admin approval"; out.after(n); }
         else if (ev.type === "done") { messages = ev.messages; conversationId = ev.conversation_id; done = true; render(); loadApprovals(); out.after(feedbackRow(text, answer)); }
         else if (ev.type === "error") throw new Error(ev.text);
       }
@@ -299,13 +305,53 @@ function feedbackRow(question, answerText) {
   row.innerHTML = 'Was this helpful? <button class="link">👍</button> <button class="link">👎</button>';
   const [up, down] = row.querySelectorAll("button");
   const send = async (rating, comment) => {
-    const { error } = await sb.rpc("submit_feedback", { p_rating: rating, p_comment: comment, p_question: question, p_answer: answerText, p_conversation: conversationId });
-    row.textContent = error ? "Couldn't send feedback: " + error.message : rating === "up" ? "Thanks!" : "Thanks. Hagai will review it.";
+    const { data, error } = await sb.rpc("submit_feedback", { p_rating: rating, p_comment: comment, p_question: question, p_answer: answerText, p_conversation: conversationId });
+    row.textContent = error ? "Couldn't send feedback: " + error.message : data?.status === "pending" ? "📨 Sent for admin approval. Once approved, the app will use it for everyone." : "Thanks!";
     save();
   };
   up.onclick = () => send("up", null);
   down.onclick = () => { const c = prompt("What was wrong or missing?"); if (c !== null) send("down", c); };
   return row;
+}
+
+// Admin only (the database checks it): feedback waiting for approval. Approve adds the rule to the app's knowledge.
+async function setupFeedbackQueue() {
+  document.getElementById("fbqWrap")?.remove();
+  const { data: admin } = await sb.rpc("is_app_admin");
+  if (!admin) return;
+  const wrap = document.createElement("span"); wrap.id = "fbqWrap";
+  const b = document.createElement("button"); b.className = "link"; b.id = "fbqBtn";
+  b.onclick = () => { const box = $("fbq"); box.hidden = !box.hidden; if (!box.hidden) loadFeedbackQueue(); };
+  wrap.append(" · ", b); $("who").appendChild(wrap);
+  loadFeedbackQueue(true);
+}
+async function loadFeedbackQueue(countOnly) {
+  const { data, error } = await sb.rpc("feedback_queue", { p_status: "pending" });
+  const items = data || [];
+  if ($("fbqBtn")) $("fbqBtn").textContent = "Feedback to approve (" + items.length + ")";
+  if (countOnly) return;
+  const box = $("fbq");
+  if (error) { box.textContent = "Couldn't load feedback: " + error.message; return; }
+  box.innerHTML = "<b>Feedback waiting for your approval (" + items.length + ")</b>" + (items.length ? "" : '<p class="muted">Nothing waiting.</p>');
+  for (const f of items) {
+    const d = document.createElement("div"); d.className = "item";
+    const who = esc(f.from_user) + (f.viewing_as ? " (viewing as " + esc(f.viewing_as) + ")" : "");
+    d.innerHTML = '<div class="muted">' + who + " · " + new Date(f.at).toLocaleString() + " · " + (f.kind === "new_info" ? "New information" : "Correction") + "</div>" +
+      (f.question ? '<div class="muted">Question: ' + esc(f.question) + "</div>" : "") +
+      "<div>" + esc(f.comment || "") + "</div>" +
+      '<div class="muted" style="margin-top:6px">Rule the app will follow if approved (you can edit it):</div>' +
+      "<textarea></textarea>" +
+      '<div class="row"><button data-d="approve">Approve</button><button class="ghost" data-d="decline">Decline</button><span class="muted"></span></div>';
+    d.querySelector("textarea").value = f.proposed_rule || f.comment || "";
+    d.querySelectorAll("button").forEach((btn) => btn.onclick = async () => {
+      d.querySelectorAll("button").forEach((x) => x.disabled = true);
+      const { data: r, error: e2 } = await sb.rpc("decide_feedback", { p_id: f.id, p_decision: btn.dataset.d, p_rule: d.querySelector("textarea").value, p_note: null });
+      d.querySelector("span").textContent = e2 ? "Error: " + e2.message : r.status === "approved" ? "Approved. The app uses it from now on." : "Declined.";
+      if (e2) d.querySelectorAll("button").forEach((x) => x.disabled = false);
+      loadFeedbackQueue(true);
+    });
+    box.appendChild(d);
+  }
 }
 
 $("askForm").onsubmit = (e) => { e.preventDefault(); const t = $("q").value.trim(); if (t) { $("q").value = ""; ask(t); } };
