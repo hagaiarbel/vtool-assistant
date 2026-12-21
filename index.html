@@ -337,8 +337,10 @@ async function loadFeedbackQueue(countOnly) {
     const d = document.createElement("div"); d.className = "item";
     const who = esc(f.from_user) + (f.viewing_as ? " (viewing as " + esc(f.viewing_as) + ")" : "");
     d.innerHTML = '<div class="muted">' + who + " · " + new Date(f.at).toLocaleString() + " · " + (f.kind === "new_info" ? "New information" : "Correction") + "</div>" +
-      (f.question ? '<div class="muted">Question: ' + esc(f.question) + "</div>" : "") +
-      "<div>" + esc(f.comment || "") + "</div>" +
+      (f.context_question ? '<div class="muted">They had asked: ' + esc(f.context_question) + "</div>" : "") +
+      (f.context_answer ? '<details class="muted"><summary>The app\'s answer</summary>' + esc(f.context_answer) + "</details>" : "") +
+      '<div style="margin-top:6px"><b>Their words:</b> “' + esc(f.user_words || f.comment || "") + '”</div>' +
+      (f.comment && f.comment !== f.user_words ? '<div class="muted">The app\'s summary: ' + esc(f.comment) + "</div>" : "") +
       '<div class="muted" style="margin-top:6px">Rule the app will follow if approved (you can edit it):</div>' +
       "<textarea></textarea>" +
       '<div class="row"><button data-d="approve">Approve</button><button class="ghost" data-d="decline">Decline</button><span class="muted"></span></div>';
